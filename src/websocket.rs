@@ -5,7 +5,9 @@
  *  Copyright (C) 2023-2025  Mles developers
  */
 use crate::auth::verify_auth;
-use crate::types::{ChannelInfo, Delivery, MlesHeader, WsEvent};
+use crate::types::{
+    ChannelInfo, Client, Delivery, MlesHeader, Out, Position, Replay, Stored, WsEvent,
+};
 use futures_util::{SinkExt, StreamExt};
 use siphasher::sip::SipHasher;
 use std::collections::{HashMap, VecDeque};
@@ -13,6 +15,7 @@ use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::SystemTime;
+use tokio::sync::Notify;
 use tokio::sync::mpsc;
 use tokio::sync::mpsc::Sender;
 use tokio::sync::oneshot;
@@ -30,7 +33,18 @@ static NEXT_SESSION: AtomicU64 = AtomicU64::new(0);
 const FRAME_STORED: u8 = 0x00;
 const FRAME_EPHEMERAL: u8 = 0x01;
 
-const WS_BUF: usize = 128;
+/// Only sent by the server, and only on numbered connections.
+const FRAME_HISTORY: u8 = 0x02;
+const FRAME_UP_TO_DATE: u8 = 0x03;
+const FRAME_RECEIPT: u8 = 0x04;
+
+/// Largest message a client can send. A photo has about a fifth of this.
+const MAX_MESSAGE: usize = 1 << 20;
+
+/// A client that is further behind is disconnected, as others would have to
+/// wait for it. It can go on from where it was.
+const WS_BUF: usize = 256;
+const CLOSE_WAIT: Duration = Duration::from_secs(5);
 const PING_INTERVAL: u64 = 24000;
 const CHANNEL_CLEANUP_DAYS: u64 = 30;
 const CLEANUP_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60); // Run once per day
@@ -47,26 +61,84 @@ fn delivery(msg: &Message) -> Option<Delivery> {
     }
 }
 
-pub(crate) fn add_message(msg: Message, limit: u32, queue: &mut VecDeque<Message>) {
-    let limit = limit as usize;
-    let len = queue.len();
-    let cap = queue.capacity();
-    if cap < limit && len == cap && cap * 2 >= limit {
-        queue.reserve(limit - queue.capacity())
+impl ChannelInfo {
+    fn new() -> Self {
+        let mut id = [0; 8];
+        // Continuing without randomness could mix up two histories
+        aws_lc_rs::rand::fill(&mut id).expect("system randomness is unavailable");
+        ChannelInfo {
+            id: u64::from_be_bytes(id),
+            newest: 0,
+            messages: VecDeque::new(),
+            last_activity: SystemTime::now(),
+        }
     }
-    if len == limit {
-        queue.pop_front();
+
+    /// Numbers a frame and keeps it, in place of the oldest if there are
+    /// `limit` already.
+    fn add(&mut self, frame: &[u8], limit: u32) -> Stored {
+        self.newest += 1;
+        let number = self.newest.to_be_bytes();
+        let stored = Stored::from([&frame[..1], &number, &frame[1..]].concat());
+        let (limit, queue) = (limit as usize, &mut self.messages);
+        let (len, cap) = (queue.len(), queue.capacity());
+        if cap < limit && len == cap && cap * 2 >= limit {
+            queue.reserve(limit - cap)
+        }
+        if len == limit {
+            queue.pop_front();
+        }
+        queue.push_back(stored.clone());
+        stored
     }
-    queue.push_back(msg);
+
+    /// What a client lacks that has the history up to `after`. That is all
+    /// if the position is from another history.
+    fn replay(&self, after: Option<Position>) -> Replay {
+        let before = self.newest - self.messages.len() as u64;
+        let known = after.filter(|p| p.history == self.id && p.number <= self.newest);
+        let skip = known.map_or(0, |p| p.number.saturating_sub(before));
+        Replay {
+            id: self.id,
+            oldest: before + 1,
+            newest: self.newest,
+            messages: self.messages.iter().skip(skip as usize).cloned().collect(),
+        }
+    }
+}
+
+/// The frame as its sender sent it.
+fn without_number(stored: &Stored) -> Message {
+    Message::binary([&stored[..1], &stored[9..]].concat())
+}
+
+fn control(kind: u8, numbers: &[u64]) -> Message {
+    let mut frame = vec![kind];
+    frame.extend(numbers.iter().flat_map(|n| n.to_be_bytes()));
+    Message::binary(frame)
+}
+
+/// Forgets the history of channels without a frame or a new connection for
+/// 30 days. Clients that are still connected go on with a new history.
+fn remove_silent(channels: &mut HashMap<u64, ChannelInfo>, now: SystemTime) {
+    let threshold = Duration::from_secs(CHANNEL_CLEANUP_DAYS * 24 * 60 * 60);
+    channels.retain(|&ch, info| {
+        let silent = now
+            .duration_since(info.last_activity)
+            .is_ok_and(|elapsed| elapsed > threshold);
+        if silent {
+            log::info!("Cleaning up inactive channel {ch:x}");
+        }
+        !silent
+    });
 }
 
 pub(crate) fn spawn_event_loop(mut rx: ReceiverStream<WsEvent>, limit: u32) {
     tokio::spawn(async move {
-        type WsSender = Sender<Option<Result<Message, warp::Error>>>;
-        type ChannelSenders = HashMap<u64, (u64, WsSender)>;
+        type ChannelClients = HashMap<u64, Client>;
 
         let mut msg_db: HashMap<u64, ChannelInfo> = HashMap::new();
-        let mut ch_db: HashMap<u64, ChannelSenders> = HashMap::new();
+        let mut ch_db: HashMap<u64, ChannelClients> = HashMap::new();
 
         // Create cleanup interval
         let mut cleanup_interval = time::interval(CLEANUP_INTERVAL);
@@ -75,81 +147,71 @@ pub(crate) fn spawn_event_loop(mut rx: ReceiverStream<WsEvent>, limit: u32) {
             tokio::select! {
                 // Handle cleanup
                 _ = cleanup_interval.tick() => {
-                    let now = SystemTime::now();
-                    let threshold = Duration::from_secs(CHANNEL_CLEANUP_DAYS * 24 * 60 * 60);
-
-                    msg_db.retain(|&ch, info| {
-                        if let Ok(elapsed) = now.duration_since(info.last_activity)
-                            && elapsed > threshold
-                        {
-                            log::info!("Cleaning up inactive channel {ch:x}");
-                            return false; // Remove channel
-                        }
-                        true // Keep channel
-                    });
+                    remove_silent(&mut msg_db, SystemTime::now());
                 }
 
                 // Handle websocket events
                 Some(event) = rx.next() => {
                     match event {
-                        WsEvent::Init(h, ch, tx2, ok_tx, session) => {
+                        WsEvent::Init(h, ch, client, after, ok_tx) => {
+                            let channel_info =
+                                msg_db.entry(ch).or_insert_with(ChannelInfo::new);
+                            channel_info.last_activity = SystemTime::now();
+                            // The queue is new, so there is room
+                            let _ = client.queue.try_send(Out::Replay(channel_info.replay(after)));
                             // A phone that changed networks must not wait for its
                             // dead connection to time out, so the newest one wins.
-                            let old = ch_db
-                                .entry(ch)
-                                .or_default()
-                                .insert(h, (session, tx2.clone()));
-                            if let Some((_, old)) = old {
+                            let old = ch_db.entry(ch).or_default().insert(h, client);
+                            if let Some(old) = old {
                                 log::info!("Replacing {h:x} in {ch:x}");
-                                // It is probably dead, so do not wait for it
-                                let _ = old.try_send(Some(Ok(Message::close())));
+                                if old.queue.try_send(Out::Plain(Message::close())).is_err() {
+                                    old.kick.notify_one();
+                                }
                             }
                             log::info!("Added {h:x} into {ch:x}");
 
                             if ok_tx.send(()).is_err() {
                                 log::debug!("Failed to send init confirmation");
                             }
-
-                            let channel_info = msg_db.entry(ch).or_insert(ChannelInfo {
-                                messages: VecDeque::new(),
-                                last_activity: SystemTime::now(),
-                            });
-                            for qmsg in &channel_info.messages {
-                                let res = tx2.send(Some(Ok(qmsg.clone()))).await;
-                                if let Err(err) = res {
-                                    log::debug!("Failed to send queue message: {}", err);
-                                }
-                            }
-                            channel_info.last_activity = SystemTime::now();
                         }
-                        WsEvent::Msg(h, ch, msg, delivery) => {
+                        WsEvent::Msg(h, ch, session, msg, delivery) => {
                             // A replaced connection may still have frames in flight.
                             // They were sent before the new one, so they count.
-                            if let Some(uid_db) = ch_db.get(&ch) {
-                                for (_, (_, tx)) in uid_db.iter().filter(|(xh, _)| **xh != h) {
-                                    if delivery == Delivery::Ephemeral {
-                                        // A newer one follows soon, so never wait for a slow receiver
-                                        if let Err(err) = tx.try_send(Some(Ok(msg.clone()))) {
-                                            log::debug!("Dropped ephemeral message: {}", err);
-                                        }
-                                        continue;
-                                    }
-                                    let res = tx.send(Some(Ok(msg.clone()))).await;
-                                    if let Err(err) = res {
-                                        log::debug!("Failed to send message: {}", err);
+                            let Some(uid_db) = ch_db.get_mut(&ch) else { continue };
+                            // It is gone if the channel was silent for long
+                            let channel_info =
+                                msg_db.entry(ch).or_insert_with(ChannelInfo::new);
+                            channel_info.last_activity = SystemTime::now();
+                            if delivery == Delivery::Ephemeral {
+                                for (_, client) in uid_db.iter().filter(|(xh, _)| **xh != h) {
+                                    // A newer one follows soon, so it may be dropped
+                                    if let Err(err) = client.queue.try_send(Out::Plain(msg.clone())) {
+                                        log::debug!("Dropped ephemeral message: {}", err);
                                     }
                                 }
-                                if let Some(channel_info) = msg_db.get_mut(&ch) {
-                                    if delivery == Delivery::Stored {
-                                        add_message(msg, limit, &mut channel_info.messages);
-                                    }
-                                    channel_info.last_activity = SystemTime::now();
-                                }
+                                continue;
                             }
+                            let stored = channel_info.add(msg.as_bytes(), limit);
+                            let number = channel_info.newest;
+                            uid_db.retain(|xh, client| {
+                                // The new connection of a user must hear what its old
+                                // one sent last, or it would miss a number
+                                let out = if *xh == h && client.session == session {
+                                    Out::Receipt(number)
+                                } else {
+                                    Out::Stored(stored.clone())
+                                };
+                                let kept = client.queue.try_send(out).is_ok();
+                                if !kept {
+                                    log::info!("Disconnecting {xh:x}, which is too slow");
+                                    client.kick.notify_one();
+                                }
+                                kept
+                            });
                         }
                         WsEvent::Logoff(h, ch, session) => {
                             if let Some(uid_db) = ch_db.get_mut(&ch)
-                                && uid_db.get(&h).is_some_and(|(s, _)| *s == session)
+                                && uid_db.get(&h).is_some_and(|c| c.session == session)
                             {
                                 uid_db.remove(&h);
                                 if uid_db.is_empty() {
@@ -165,6 +227,30 @@ pub(crate) fn spawn_event_loop(mut rx: ReceiverStream<WsEvent>, limit: u32) {
     });
 }
 
+/// Sends what a client lacks. Only this connection waits for it.
+async fn send_replay<S>(ws: &mut S, replay: Replay, numbered: bool) -> Result<(), S::Error>
+where
+    S: futures_util::Sink<Message> + Unpin,
+{
+    if numbered {
+        let start = control(FRAME_HISTORY, &[replay.id, replay.oldest]);
+        ws.send(start).await?;
+    }
+    for stored in replay.messages {
+        let msg = if numbered {
+            Message::binary(stored)
+        } else {
+            without_number(&stored)
+        };
+        ws.send(msg).await?;
+    }
+    if numbered {
+        let end = control(FRAME_UP_TO_DATE, &[replay.newest]);
+        ws.send(end).await?;
+    }
+    Ok(())
+}
+
 pub(crate) fn create_ws_handler(
     tx_clone: Sender<WsEvent>,
 ) -> impl warp::Filter<Extract = (impl warp::Reply,), Error = warp::Rejection> + Clone {
@@ -174,9 +260,10 @@ pub(crate) fn create_ws_handler(
         .and(warp::ws())
         .map(move |ws: warp::ws::Ws| {
             let tx_inner = tx_clone.clone();
+            let ws = ws.max_message_size(MAX_MESSAGE).max_frame_size(MAX_MESSAGE);
             ws.on_upgrade(move |websocket| {
                 let session = NEXT_SESSION.fetch_add(1, Ordering::Relaxed);
-                let (tx2, rx2) = mpsc::channel::<Option<Result<Message, warp::Error>>>(WS_BUF);
+                let (tx2, rx2) = mpsc::channel::<Out>(WS_BUF);
                 let (ok_tx, ok_rx) = oneshot::channel();
                 let mut rx2 = ReceiverStream::new(rx2);
                 let (mut ws_tx, mut ws_rx) = websocket.split();
@@ -184,6 +271,8 @@ pub(crate) fn create_ws_handler(
                 let ch = Arc::new(AtomicU64::new(0));
                 let ping_cntr = Arc::new(AtomicU64::new(0));
                 let is_closed = Arc::new(AtomicBool::new(false));
+                let kick = Arc::new(Notify::new());
+                let numbered = Arc::new(AtomicBool::new(false));
 
                 // Message receiver task
                 let tx = tx_inner.clone();
@@ -192,6 +281,8 @@ pub(crate) fn create_ws_handler(
                 let ch_clone = ch.clone();
                 let ping_cntr_clone = ping_cntr.clone();
                 let is_closed_rx = is_closed.clone();
+                let kick_rx = kick.clone();
+                let numbered_rx = numbered.clone();
 
                 tokio::spawn(async move {
                     let h = h_clone;
@@ -221,7 +312,7 @@ pub(crate) fn create_ws_handler(
                                 }
 
                                 let mut hasher = SipHasher::new();
-                                msghdr.hash(&mut hasher);
+                                (&msghdr.uid, &msghdr.channel, &msghdr.auth).hash(&mut hasher);
                                 h.store(hasher.finish(), Ordering::SeqCst);
                                 ch.store(
                                     SipHasher::new().hash(msghdr.channel.as_bytes()),
@@ -242,13 +333,19 @@ pub(crate) fn create_ws_handler(
                                     return;
                                 }
 
+                                numbered_rx.store(msghdr.after.is_some(), Ordering::SeqCst);
+                                let client = Client {
+                                    session,
+                                    queue: tx2_spawn.clone(),
+                                    kick: kick_rx,
+                                };
                                 if let Err(err) = tx
                                     .send(WsEvent::Init(
                                         h.load(Ordering::SeqCst),
                                         ch.load(Ordering::SeqCst),
-                                        tx2_spawn.clone(),
+                                        client,
+                                        msghdr.after.as_deref().and_then(Position::parse),
                                         ok_tx,
-                                        session,
                                     ))
                                     .await
                                 {
@@ -271,7 +368,7 @@ pub(crate) fn create_ws_handler(
                             is_closed_rx.store(true, Ordering::SeqCst);
                             h.store(0, Ordering::SeqCst);
                             ch.store(0, Ordering::SeqCst);
-                            let _ = tx2_spawn.send(Some(Ok(Message::close()))).await;
+                            let _ = tx2_spawn.send(Out::Plain(Message::close())).await;
                             return;
                         }
                     }
@@ -309,7 +406,7 @@ pub(crate) fn create_ws_handler(
 
                         let Some(delivery) = delivery(&msg) else {
                             log::debug!("Invalid frame, closing");
-                            let _ = tx2_spawn.send(Some(Ok(Message::close()))).await;
+                            let _ = tx2_spawn.send(Out::Plain(Message::close())).await;
                             break;
                         };
 
@@ -317,6 +414,7 @@ pub(crate) fn create_ws_handler(
                             .send(WsEvent::Msg(
                                 h.load(Ordering::SeqCst),
                                 ch.load(Ordering::SeqCst),
+                                session,
                                 msg,
                                 delivery,
                             ))
@@ -327,7 +425,7 @@ pub(crate) fn create_ws_handler(
                         }
                     }
                     is_closed_rx.store(true, Ordering::SeqCst);
-                    let _ = tx2_spawn.send(None).await;
+                    let _ = tx2_spawn.send(Out::End).await;
                 });
 
                 // Ping handler task
@@ -342,7 +440,7 @@ pub(crate) fn create_ws_handler(
                         interval.tick().await;
 
                         if tx2_inner
-                            .send(Some(Ok(Message::ping(Vec::new()))))
+                            .send(Out::Plain(Message::ping(Vec::new())))
                             .await
                             .is_err()
                         {
@@ -353,7 +451,7 @@ pub(crate) fn create_ws_handler(
                         if ping_cnt > 2 {
                             log::debug!("No pongs received, closing connection");
                             is_closed_ping.store(true, Ordering::SeqCst);
-                            let _ = tx2_inner.send(None).await;
+                            let _ = tx2_inner.send(Out::End).await;
                             break;
                         }
                     }
@@ -362,14 +460,26 @@ pub(crate) fn create_ws_handler(
                 // Message sender task
                 let is_closed_tx = is_closed.clone();
                 async move {
-                    while let Some(Some(Ok(msg))) = rx2.next().await {
-                        if is_closed_tx.load(Ordering::SeqCst) {
-                            break;
-                        }
-
-                        match ws_tx.send(msg).await {
-                            Ok(_) => {}
-                            Err(err) => {
+                    let write = async {
+                        while let Some(out) = rx2.next().await {
+                            if is_closed_tx.load(Ordering::SeqCst) {
+                                break;
+                            }
+                            let numbered = numbered.load(Ordering::SeqCst);
+                            let done = match out {
+                                Out::End => break,
+                                Out::Replay(replay) => {
+                                    send_replay(&mut ws_tx, replay, numbered).await
+                                }
+                                Out::Stored(s) if numbered => ws_tx.send(Message::binary(s)).await,
+                                Out::Stored(s) => ws_tx.send(without_number(&s)).await,
+                                Out::Receipt(n) if numbered => {
+                                    ws_tx.send(control(FRAME_RECEIPT, &[n])).await
+                                }
+                                Out::Receipt(_) => Ok(()),
+                                Out::Plain(msg) => ws_tx.send(msg).await,
+                            };
+                            if let Err(err) = done {
                                 // Handle specific error cases
                                 if err.to_string().contains("broken pipe")
                                     || err.to_string().contains("connection reset")
@@ -384,10 +494,17 @@ pub(crate) fn create_ws_handler(
                                 break;
                             }
                         }
+                    };
+                    let kicked = tokio::select! {
+                        _ = write => false,
+                        _ = kick.notified() => true,
+                    };
+                    if kicked {
+                        is_closed_tx.store(true, Ordering::SeqCst);
                     }
 
                     // Final cleanup
-                    let _ = ws_tx.send(Message::close()).await;
+                    let _ = time::timeout(CLOSE_WAIT, ws_tx.send(Message::close())).await;
                     let hval = h.load(Ordering::SeqCst);
                     let chval = ch.load(Ordering::SeqCst);
                     if hval != 0 && chval != 0 {
@@ -416,13 +533,22 @@ mod tests {
     }
 
     async fn join(tx: &Sender<WsEvent>, uid: &str, channel: &str) -> WsClient {
+        join_with(tx, uid, channel, "").await
+    }
+
+    /// With a numbered connection.
+    async fn join_after(tx: &Sender<WsEvent>, uid: &str, after: &str) -> WsClient {
+        join_with(tx, uid, "ch", &format!(r#","after":"{after}""#)).await
+    }
+
+    async fn join_with(tx: &Sender<WsEvent>, uid: &str, channel: &str, more: &str) -> WsClient {
         let mut client = warp::test::ws()
             .header("Sec-WebSocket-Protocol", ACCEPTED_PROTOCOL)
             .handshake(create_ws_handler(tx.clone()))
             .await
             .expect("handshake");
         client
-            .send_text(format!(r#"{{"uid":"{uid}","channel":"{channel}"}}"#))
+            .send_text(format!(r#"{{"uid":"{uid}","channel":"{channel}"{more}}}"#))
             .await;
         // Let the event loop register the client
         time::sleep(Duration::from_millis(50)).await;
@@ -516,17 +642,184 @@ mod tests {
         let tx = server(200);
         let (old_tx, _old_rx) = mpsc::channel(8);
         let (new_tx, mut new_rx) = mpsc::channel(8);
-        for (id, sender) in [(1, old_tx), (2, new_tx)] {
+        for (session, queue) in [(1, old_tx), (2, new_tx)] {
+            let kick = Arc::default();
+            let client = Client {
+                session,
+                queue,
+                kick,
+            };
             let (ok_tx, ok_rx) = oneshot::channel();
-            let init = WsEvent::Init(7, 1, sender, ok_tx, id);
+            let init = WsEvent::Init(7, 1, client, None, ok_tx);
             tx.send(init).await.unwrap();
             ok_rx.await.unwrap();
         }
+        assert!(matches!(new_rx.recv().await, Some(Out::Replay(_))));
         tx.send(WsEvent::Logoff(7, 1, 1)).await.unwrap();
-        let msg = WsEvent::Msg(8, 1, Message::binary(b"x".to_vec()), Delivery::Stored);
-        tx.send(msg).await.unwrap();
+        let msg = Message::binary(b"\0x".to_vec());
+        tx.send(WsEvent::Msg(8, 1, 3, msg, Delivery::Stored))
+            .await
+            .unwrap();
         let got = time::timeout(Duration::from_secs(1), new_rx.recv()).await;
-        assert_eq!(got.unwrap().unwrap().unwrap().unwrap().as_bytes(), b"x");
+        let Some(Out::Stored(got)) = got.unwrap() else {
+            panic!("not the frame")
+        };
+        assert_eq!(without_number(&got).as_bytes(), b"\0x");
+    }
+
+    /// History id, oldest number, stored frames, newest number.
+    fn replayed(msgs: &[Message]) -> (String, u64, Vec<(u64, &[u8])>, u64) {
+        let number = |b: &[u8]| u64::from_be_bytes(b.try_into().unwrap());
+        let b = bytes(msgs);
+        let (first, last) = (b[0], b[b.len() - 1]);
+        assert_eq!((first[0], first.len()), (FRAME_HISTORY, 17));
+        assert_eq!((last[0], last.len()), (FRAME_UP_TO_DATE, 9));
+        let stored = b[1..b.len() - 1].iter().map(|f| {
+            assert_eq!(f[0], FRAME_STORED);
+            (number(&f[1..9]), &f[9..])
+        });
+        let id = format!("{:016x}", number(&first[1..9]));
+        (
+            id,
+            number(&first[9..]),
+            stored.collect(),
+            number(&last[1..]),
+        )
+    }
+
+    #[tokio::test]
+    async fn only_what_was_missed_is_sent_again() {
+        let tx = server(3);
+        let mut alice = join_after(&tx, "alice", "").await;
+        let empty = drain(&mut alice).await;
+        let (id, oldest, stored, newest) = replayed(&empty);
+        assert_eq!((oldest, stored.len(), newest), (1, 0, 0));
+        for text in [&b"\x00a"[..], b"\x01typing", b"\x00b"] {
+            alice.send(Message::binary(text.to_vec())).await;
+        }
+        let receipts = [control(FRAME_RECEIPT, &[1]), control(FRAME_RECEIPT, &[2])];
+        assert_eq!(bytes(&drain(&mut alice).await), bytes(&receipts));
+
+        let have = |n: u64| format!("{id}:{n}");
+        for (after, expect) in [
+            (have(1), vec![(2, &b"b"[..])]),
+            (have(2), vec![]),
+            (String::new(), vec![(1, b"a"), (2, b"b")]),
+            // Not from this history
+            (have(3), vec![(1, b"a"), (2, b"b")]),
+            ("0:1".into(), vec![(1, b"a"), (2, b"b")]),
+            ("nonsense".into(), vec![(1, b"a"), (2, b"b")]),
+        ] {
+            let mut bob = join_after(&tx, "bob", &after).await;
+            let got = drain(&mut bob).await;
+            assert_eq!(replayed(&got), (id.clone(), 1, expect, 2), "{after}");
+        }
+
+        // Some of what bob lacks is gone
+        let mut bob = join_after(&tx, "bob", &have(1)).await;
+        drain(&mut bob).await;
+        for text in [b"\0c", b"\0d", b"\0e"] {
+            alice.send(Message::binary(text.to_vec())).await;
+        }
+        let live = drain(&mut bob).await;
+        assert_eq!(live[0].as_bytes(), b"\0\0\0\0\0\0\0\0\x03c");
+        let mut bob = join_after(&tx, "bob", &have(1)).await;
+        let got = drain(&mut bob).await;
+        let expect = vec![(3, &b"c"[..]), (4, b"d"), (5, b"e")];
+        assert_eq!(replayed(&got), (id, 3, expect, 5));
+
+        // Without a position all is as before
+        let mut carol = join(&tx, "carol", "ch").await;
+        assert_eq!(
+            bytes(&drain(&mut carol).await),
+            [&b"\0c"[..], b"\0d", b"\0e"]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_new_connection_hears_what_the_old_one_sent_last() {
+        let tx = server(200);
+        let (queue, mut new) = mpsc::channel(8);
+        let client = Client {
+            session: 2,
+            queue,
+            kick: Arc::default(),
+        };
+        let (ok_tx, ok_rx) = oneshot::channel();
+        tx.send(WsEvent::Init(7, 1, client, None, ok_tx))
+            .await
+            .unwrap();
+        ok_rx.await.unwrap();
+        for session in [1, 2] {
+            let msg = Message::binary(b"\0x".to_vec());
+            tx.send(WsEvent::Msg(7, 1, session, msg, Delivery::Stored))
+                .await
+                .unwrap();
+        }
+        assert!(matches!(new.recv().await, Some(Out::Replay(_))));
+        assert!(matches!(new.recv().await, Some(Out::Stored(_))));
+        assert!(matches!(new.recv().await, Some(Out::Receipt(2))));
+    }
+
+    #[tokio::test]
+    async fn a_slow_client_does_not_hold_up_others() {
+        let tx = server(2000);
+        let (queue, _never_read) = mpsc::channel(4);
+        let kick = Arc::new(Notify::new());
+        let client = Client {
+            session: 0,
+            queue,
+            kick: kick.clone(),
+        };
+        let (ok_tx, _ok_rx) = oneshot::channel();
+        tx.send(WsEvent::Init(
+            7,
+            SipHasher::new().hash(b"ch"),
+            client,
+            None,
+            ok_tx,
+        ))
+        .await
+        .unwrap();
+        let mut alice = join(&tx, "alice", "ch").await;
+        let mut bob = join(&tx, "bob", "ch").await;
+        for _ in 0..50 {
+            alice.send(Message::binary(vec![0; 1000])).await;
+        }
+        assert_eq!(drain(&mut bob).await.len(), 50);
+        time::timeout(Duration::from_secs(1), kick.notified())
+            .await
+            .expect("the slow one is disconnected");
+    }
+
+    #[tokio::test]
+    async fn too_large_messages_are_refused() {
+        let tx = server(200);
+        let mut alice = join(&tx, "alice", "ch").await;
+        let mut bob = join(&tx, "bob", "ch").await;
+        alice.send(Message::binary(vec![0; MAX_MESSAGE])).await;
+        let got = drain(&mut bob).await;
+        assert_eq!((got.len(), got[0].as_bytes().len()), (1, MAX_MESSAGE));
+        alice.send(Message::binary(vec![0; MAX_MESSAGE + 1])).await;
+        assert!(drain(&mut bob).await.is_empty());
+        alice.recv_closed().await.expect("sender is disconnected");
+    }
+
+    #[test]
+    fn history_is_deleted_after_30_silent_days() {
+        let now = SystemTime::now();
+        let mut channels = HashMap::new();
+        for days in [0, 29, 31] {
+            let mut info = ChannelInfo::new();
+            info.add(b"\0x", 200);
+            info.last_activity = now - Duration::from_secs(days * 24 * 60 * 60);
+            channels.insert(days, info);
+        }
+        remove_silent(&mut channels, now);
+        let mut left: Vec<_> = channels.keys().copied().collect();
+        left.sort();
+        assert_eq!(left, [0, 29]);
+        assert_eq!(channels[&29].messages.len(), 1);
     }
 
     #[tokio::test]

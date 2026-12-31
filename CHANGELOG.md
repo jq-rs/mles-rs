@@ -10,6 +10,11 @@ Mles protocol v3 (`mles-websocket-v3`), see docs/mles-v3.md: ephemeral frames ar
 relayed but not kept in history, and a new connection replaces an older one of the same
 user.
 
+Clients can ask for only the frames they have not seen, and then also get receipts and a
+mark for the end of the history. A slow client no longer holds up others.
+
+Messages are at most 1 MiB.
+
 Breaking: v2 (`mles-websocket`) is no longer supported, and its clients cannot connect.
 
 Encrypted file storage for owners of a zkLicensing license (`--files`, `--license-app`).

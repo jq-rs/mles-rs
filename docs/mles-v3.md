@@ -1,6 +1,6 @@
 # Mles protocol v3 (draft)
 
-Status: draft. The server implements sections 1 to 4. Section 5 is proposed.
+Status: draft, implemented by the server.
 
 v3 lets a client mark a frame as *ephemeral*: the server relays it but never
 keeps it in history. This is for data that is stale within a second, such as
@@ -17,9 +17,13 @@ server that would silently store everything:
 A server without v3 refuses the handshake, and this server refuses v2
 (`mles-websocket`). The new subprotocol name is not registered with IANA.
 
-The first frame is the same JSON text header as in v2:
+The first frame is the same JSON text header as in v2, with one optional addition:
 
-    {"uid":"<user identification>","channel":"<selected channel>","auth":"<optional>"}
+    {"uid":"<user identification>","channel":"<selected channel>","auth":"<optional>",
+     "after":"<optional position>"}
+
+With `after` the connection is numbered (section 4): the client gets only what it has not
+seen. Without it, the server sends its whole history first and frames as in section 2.
 
 ## 2. Frames
 
@@ -31,8 +35,9 @@ After the header, a client sends binary frames only. The first byte is the type:
 | `0x01` | Ephemeral | yes     | no                |
 | other  | Reserved  | server closes the connection | |
 
-An empty frame or a text frame also closes the connection. The server relays
-frames unchanged, including the type byte.
+An empty frame, a text frame or a message of more than 1 MiB (1 048 576 bytes) also closes
+the connection. The server relays frames unchanged, including the type byte, except for the
+number on numbered connections.
 
 ## 3. Delivery
 
@@ -40,12 +45,42 @@ frames unchanged, including the type byte.
 - Ephemeral frames are best effort. The server drops one instead of waiting when
   a receiver is behind, so each must be useful without the previous ones.
 - Join headers are not stored or replayed. In v2 each reconnect uses a slot.
+- The history has a limit in frames (`--limit`) but not in bytes. It is lost when the server
+  restarts, or after 30 days without a frame.
+- A client that is more than 256 frames behind is disconnected, so that others need not wait.
 - WebSocket pings are answered and are neither relayed nor stored.
 - The newest connection wins. If the same uid joins a channel again, the server closes
   the older connection and serves the new one. In v2 the new one is refused, which locks
   out a phone that changed networks until its dead connection times out.
 
-## 4. Files
+## 4. Numbered connections
+
+The server numbers the stored frames of a channel 1, 2, 3 and so on, and gives each history
+a random id. A client that sends `after` in its header gets these frames from the server.
+Numbers are 8 bytes, big-endian.
+
+| Frame | Meaning |
+|-------|---------|
+| `0x00 number[8] content` | Stored frame, also from the history |
+| `0x01 content` | Ephemeral frame, as in section 2 |
+| `0x02 history[8] oldest[8]` | Comes first. `oldest` is the lowest number the server keeps, or the next one if it keeps none |
+| `0x03 newest[8]` | The client has got all of the history |
+| `0x04 number[8]` | Receipt: the server has stored the next frame of this client under this number |
+
+`after` is `<history>:<number>`, with the history id as 16 hex digits and the number of the
+last frame the client has, or empty if it has nothing. The server sends the stored frames
+after that number. If the history is another one, or the position makes no sense, it sends
+all it has. If `oldest` is more than one above the client's number, some are gone.
+
+- Between `0x02` and `0x03` come only stored frames.
+- Numbers never skip one, counting receipts. A client can therefore keep the last number it
+  got as its position. It should save it together with the frame.
+- Receipts come in the order in which the client sent its stored frames on this connection.
+  What has no receipt when a connection ends may be lost, so the client sends it again. If
+  the server had it after all, it is among the frames that the client gets first.
+- What clients send does not change: section 2 applies to them.
+
+## 5. Files
 
 A server may keep encrypted files, such as videos, for owners of a license sold through
 [zkLicensing](https://zklicensing.com). Uploading needs a license, reading does not. Files
@@ -73,15 +108,3 @@ whether that license is valid. A challenge lives 5 minutes, a session one hour.
 **Claiming.** `Mles-Claim-Hash` is the SHA-256 of the claim key, in hex. A claimed part is
 deleted, but the server remembers the claimant for twice `days`. Two devices that both try
 to claim a part therefore agree on who got it, which is how a phone hands its keys over.
-
-## 5. Proposed additions (not implemented)
-
-These also change the wire format or its meaning, so they should be decided
-before v3 is declared stable.
-
-1. **End-of-history marker.** One server frame after replay, so clients need not
-   guess with timers when they have caught up.
-2. **Resume position.** Stored frames get a sequence number and a client asks for
-   those after the last one it has. Today every reconnect replays everything.
-3. **Size limits.** A maximum frame size, and a history limit in bytes as well as
-   in frames.
