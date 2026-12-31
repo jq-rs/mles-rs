@@ -32,6 +32,7 @@ use warp::path::Tail;
 
 /// Largest part of a file.
 pub(crate) const MAX_PART: u64 = 4 << 20;
+const MAX_LOGIN: u64 = 4096;
 const SESSION: Duration = Duration::from_secs(60 * 60);
 const CHALLENGE: Duration = Duration::from_secs(5 * 60);
 const CLEANUP: Duration = Duration::from_secs(60 * 60);
@@ -258,6 +259,13 @@ impl Files {
         (expiry > now()).then(|| body[8..].try_into().expect("32 bytes"))
     }
 
+    /// The license of a valid session.
+    fn session(&self, headers: &HeaderMap) -> Option<Id> {
+        let bearer = headers.get("authorization")?.to_str().ok()?;
+        let license = self.read_token(bearer.strip_prefix("Bearer ")?)?;
+        (license != [0; 32]).then_some(license)
+    }
+
     async fn login(&self, headers: &HeaderMap, body: &[u8]) -> Answer {
         let login: Login = serde_json::from_slice(body).map_err(|_| BAD)?;
         // The signature names the host, so that no other server can use it here
@@ -315,10 +323,7 @@ impl Files {
     }
 
     async fn put(&self, id: Id, headers: &HeaderMap, body: Bytes) -> Answer {
-        let bearer = headers.get("authorization").and_then(|h| h.to_str().ok());
-        let token = bearer.and_then(|h| h.strip_prefix("Bearer "));
-        let license = token.and_then(|t| self.read_token(t));
-        let license = license.filter(|l| *l != [0; 32]).ok_or(NO_SESSION)?;
+        let license = self.session(headers).ok_or(NO_SESSION)?;
         let claim_hash = match headers.get(CLAIM_HASH) {
             Some(h) => Some(h.to_str().ok().and_then(unhex).ok_or(BAD)?),
             None => None,
@@ -588,6 +593,7 @@ fn json(value: &impl Serialize) -> Answer {
 
 /// Everything under `/mles/v3/files`.
 pub(crate) fn create_file_routes(files: Arc<Files>) -> BoxedFilter<(Box<dyn warp::Reply>,)> {
+    let refusing = files.clone();
     let base = warp::path("mles")
         .and(warp::path("v3"))
         .and(warp::path("files"))
@@ -595,7 +601,19 @@ pub(crate) fn create_file_routes(files: Arc<Files>) -> BoxedFilter<(Box<dyn warp
     let no_body = warp::any()
         .and(warp::get().or(warp::delete()).unify())
         .map(Bytes::new);
-    let body = warp::body::content_length_limit(MAX_PART).and(warp::body::bytes());
+    // Only a session may send much, so check it before reading
+    let sessions = files.clone();
+    let has_session = warp::header::headers_cloned()
+        .and_then(move |headers: HeaderMap| {
+            let known = sessions.session(&headers).is_some();
+            async move { if known { Ok(()) } else { Err(warp::reject()) } }
+        })
+        .untuple_one();
+    let part = warp::put()
+        .and(has_session)
+        .and(warp::body::content_length_limit(MAX_PART));
+    let login = warp::post().and(warp::body::content_length_limit(MAX_LOGIN));
+    let body = part.or(login).unify().and(warp::body::bytes());
     let handled = base
         .and(warp::method())
         .and(warp::header::headers_cloned())
@@ -610,9 +628,16 @@ pub(crate) fn create_file_routes(files: Arc<Files>) -> BoxedFilter<(Box<dyn warp
             },
         );
     // Without this the web root would answer
-    let too_large = Fail(StatusCode::PAYLOAD_TOO_LARGE, "size");
-    let too_large = error(too_large);
-    let refused = base.map(move |_: Tail| too_large.clone());
+    let refused = base
+        .and(warp::method())
+        .and(warp::header::headers_cloned())
+        .map(move |_: Tail, method: Method, headers: HeaderMap| {
+            error(match method {
+                Method::PUT if refusing.session(&headers).is_none() => NO_SESSION,
+                Method::PUT | Method::POST => Fail(StatusCode::PAYLOAD_TOO_LARGE, "size"),
+                _ => Fail(StatusCode::METHOD_NOT_ALLOWED, "method"),
+            })
+        });
     handled
         .or(refused)
         .unify()
@@ -801,10 +826,11 @@ mod tests {
             &token.replace("Bearer", "Basic"),
             &challenge,
         ] {
-            assert_eq!(
-                code(&t.put(bad, 3, b"x", None).await),
-                (401, "session".into())
-            );
+            // The large one is refused before it is read
+            for data in [b"x", &large[..]] {
+                let refused = t.put(bad, 3, data, None).await;
+                assert_eq!(code(&refused), (401, "session".into()));
+            }
         }
     }
 
