@@ -15,6 +15,8 @@ mark for the end of the history. A slow client no longer holds up others.
 
 Messages are at most 1 MiB.
 
+Owners of a license are told when it expires.
+
 Breaking: v2 (`mles-websocket`) is no longer supported, and its clients cannot connect.
 
 Encrypted file storage for owners of a zkLicensing license (`--files`, `--license-app`).

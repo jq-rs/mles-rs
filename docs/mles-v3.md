@@ -93,7 +93,7 @@ bytes in lower case hex. Errors are JSON: `{"error":"<code>"}`.
 | Request | Answer |
 |---------|--------|
 | `GET /` | `licenseApps`, `licenseNetwork`, `challenge`, `maxPart`, `quota` (bytes per license), `days` until files are deleted. Any other answer means that the server keeps no files. |
-| `POST /session` with `licenseApp`, `publicKey`, `challenge`, `signature` | `token`, `seconds`. `402 license` without a valid license, `503 license-check` if it cannot be checked now. |
+| `POST /session` with `licenseApp`, `publicKey`, `challenge`, `signature` | `token`, `seconds`, and `licenseExpires` (ISO 8601) if the license ends. `402 license` without a valid license, `503 license-check` if it cannot be checked now. |
 | `PUT /<id>` with `Authorization: Bearer <token>` and optionally `Mles-Claim-Hash` | `201`. `401 session`, `409 exists`, `507 quota` (of this license), `507 full` (the server). |
 | `GET /<id>` | The part. `404 not-found`, `409 claimed`. |
 | `DELETE /<id>` with `Mles-Claim-Key` and `Mles-Claimant` | `204` for the first claimant, also when repeated. `409 claimed` for any other. |

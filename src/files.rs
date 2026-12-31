@@ -139,14 +139,21 @@ struct Login {
 }
 
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 struct Session {
     token: String,
     seconds: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    license_expires: Option<String>,
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct Verified {
     valid: bool,
+    /// ISO 8601. Anything else is not worth refusing a valid license for.
+    #[serde(default)]
+    expires_at: serde_json::Value,
 }
 
 impl Files {
@@ -286,16 +293,19 @@ impl Files {
             return Err(NO_LICENSE);
         }
         let license = owner.license_hash();
-        if !self.check_license(&login.license_app, &license).await? {
+        let verified = self.check_license(&login.license_app, &license).await?;
+        if !verified.valid {
             return Err(NO_LICENSE);
         }
+        let expires = verified.expires_at.as_str().filter(|s| s.len() <= 40);
         json(&Session {
             token: self.token(SESSION, &sha256(&[license.as_bytes()])),
             seconds: SESSION.as_secs(),
+            license_expires: expires.map(String::from),
         })
     }
 
-    async fn check_license(&self, app: &str, license: &str) -> Result<bool, Fail> {
+    async fn check_license(&self, app: &str, license: &str) -> Result<Verified, Fail> {
         // Both are checked base58 and decimal, so nothing needs escaping
         let uri = format!(
             "{}?licenseHash={license}&zkAppAddress={app}&network={}",
@@ -317,7 +327,7 @@ impl Files {
             serde_json::from_slice::<Verified>(&body).ok()
         };
         match tokio::time::timeout(LICENSE_TIMEOUT, ask).await {
-            Ok(Some(v)) => Ok(v.valid),
+            Ok(Some(v)) => Ok(v),
             _ => Err(NO_CHECK),
         }
     }
@@ -662,6 +672,7 @@ mod tests {
 
     const APP: &str = "B62qr9CnY6jz2Zu9fXF347yvArXHyDrEY3v6WLWMeNaPpKx95GaL24U";
     const HOST: &str = "mles.test";
+    const EXPIRES: &str = "2027-01-31T12:00:00.000Z";
 
     /// Accepts one license, as a verify service would.
     async fn verifier(good: String, asked: Arc<AtomicUsize>) -> String {
@@ -671,7 +682,7 @@ mod tests {
                 asked.fetch_add(1, Ordering::SeqCst);
                 assert_eq!((&*q["zkAppAddress"], &*q["network"]), (APP, "devnet"));
                 let valid = q["licenseHash"] == good;
-                warp::reply::json(&serde_json::json!({"valid": valid, "expiresAt": null}))
+                warp::reply::json(&serde_json::json!({"valid": valid, "expiresAt": EXPIRES}))
             });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -734,6 +745,7 @@ mod tests {
             let session = self.login(42, HOST).await;
             assert_eq!(session.status(), 200);
             let session: serde_json::Value = serde_json::from_slice(session.body()).unwrap();
+            assert_eq!(session["licenseExpires"], EXPIRES);
             format!("Bearer {}", session["token"].as_str().unwrap())
         }
 
@@ -831,6 +843,18 @@ mod tests {
                 let refused = t.put(bad, 3, data, None).await;
                 assert_eq!(code(&refused), (401, "session".into()));
             }
+        }
+    }
+
+    #[test]
+    fn a_license_without_a_date_is_fine() {
+        for (date, text) in [
+            ("", None),
+            (r#","expiresAt":null"#, None),
+            (r#","expiresAt":5"#, None),
+        ] {
+            let v: Verified = serde_json::from_str(&format!(r#"{{"valid":true{date}}}"#)).unwrap();
+            assert_eq!((v.valid, v.expires_at.as_str()), (true, text));
         }
     }
 
