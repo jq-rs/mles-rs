@@ -190,6 +190,9 @@ struct Slot {
     device_commitment: String,
     bound_at_slot: u64,
     freed_at_slot: u64,
+    /// For people, such as "Silent Otter"
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
 }
 
 /// The license as it is on the chain.
@@ -1060,11 +1063,13 @@ mod tests {
                 "boundAtSlot": bound, "freedAtSlot": freed,
             })
         };
-        let slots = serde_json::json!([slot(0, "0", 10, 20), null, slot(2, &device, 30, 0)]);
+        let mut named = slot(2, &device, 30, 0);
+        named["name"] = "Silent Otter".into();
+        let slots = serde_json::json!([slot(0, "0", 10, 20), null, named]);
         let t = Test::with_devices(slots).await;
         let told = serde_json::json!({
             "licenseApp": LIVE_APP, "cap": 3, "expirySlot": 9000, "currentSlot": 8000,
-            "slots": [slot(0, "0", 10, 20), slot(2, &device, 30, 0)],
+            "slots": [slot(0, "0", 10, 20), named],
         });
 
         let good = t.login_from(Some((5, 5)), 42, HOST).await;

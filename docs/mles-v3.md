@@ -111,7 +111,8 @@ the slot holds the hash of its public key, made like the license hash. The devic
 same message as the owner, with its own key and hash, and sends `deviceKey` and
 `deviceSignature`. A session needs both the license and one of its slots. The answer to
 `POST /session`, also `403 device`, then has `devices`: `licenseApp` (the address where the
-license is now), `cap`, `expirySlot`, `currentSlot` and `slots` as zkLicensing gives them.
+license is now), `cap`, `expirySlot`, `currentSlot` and `slots` as zkLicensing gives them,
+also with a `name` to show for each device if it has one.
 That is what a client needs to sign a change of a slot. The change itself goes to
 zkLicensing, not to this server. A freed device keeps its session until that ends.
 
