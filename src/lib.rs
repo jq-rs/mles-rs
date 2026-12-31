@@ -8,12 +8,18 @@
 pub(crate) mod auth;
 pub(crate) mod cache;
 pub(crate) mod compression;
+pub(crate) mod files;
 pub(crate) mod http;
+// Signing is for clients and tests
+#[allow(dead_code)]
+pub(crate) mod ownership;
+pub(crate) mod poseidon_params;
 pub(crate) mod proxy;
 pub(crate) mod server;
 pub(crate) mod types;
 pub(crate) mod websocket;
 
+pub use files::FilesConfig;
 use std::io;
 use std::net::Ipv6Addr;
 use std::num::NonZeroU32;
@@ -71,6 +77,8 @@ pub struct ServerConfig {
     /// SharedArrayBuffer and WebAssembly threads), and
     /// `Access-Control-Allow-Origin: *` on JSON files.
     pub cors: bool,
+    /// Encrypted file storage for owners of a license. `None` disables it.
+    pub files: Option<FilesConfig>,
 }
 
 /// Run the Mles server with the given configuration
@@ -93,6 +101,12 @@ pub async fn run(config: ServerConfig) -> io::Result<()> {
 
     // Spawn WebSocket event loop
     websocket::spawn_event_loop(rx, limit);
+
+    // Open the file storage before anything is served
+    let files = config
+        .files
+        .map(|f| files::Files::open(f, &config.domains))
+        .transpose()?;
 
     // Create TCP listener
     let addr = format!("[{}]:{}", Ipv6Addr::UNSPECIFIED, config.port)
@@ -165,6 +179,14 @@ pub async fn run(config: ServerConfig) -> io::Result<()> {
         let client = proxy::create_client();
         let proxy_routes = proxy::create_proxy_routes(&config.proxies, client);
         proxy_routes.or(index).unify().boxed()
+    };
+    let http_routes = match files {
+        Some(files) => {
+            files.spawn_cleanup();
+            let files = files::create_file_routes(files);
+            files.or(http_routes).unify().boxed()
+        }
+        None => http_routes,
     };
     let tlsroutes = ws.or(http_routes);
 

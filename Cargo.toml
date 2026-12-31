@@ -42,8 +42,13 @@ http-types = "2"
 lru = "0.16"
 governor = "0.6"
 httpdate = "1"
+aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys"] }
+pasta_curves = { version = "0.6", default-features = false, features = ["alloc"] }
+bs58 = { version = "0.5", features = ["check"] }
+hyper-rustls = { version = "0.27", default-features = false, features = ["aws-lc-rs", "http1", "webpki-roots", "tls12"] }
 
 [dev-dependencies]
+tempfile = "3"
 warp = { version = "0.4", features = ["websocket", "test"] }
 
 [profile.release]

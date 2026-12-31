@@ -1,6 +1,6 @@
 # Mles protocol v3 (draft)
 
-Status: draft. The server implements sections 1 to 3. Section 4 is proposed.
+Status: draft. The server implements sections 1 to 4. Section 5 is proposed.
 
 v3 lets a client mark a frame as *ephemeral*: the server relays it but never
 keeps it in history. This is for data that is stale within a second, such as
@@ -45,7 +45,36 @@ frames unchanged, including the type byte.
   the older connection and serves the new one. In v2 the new one is refused, which locks
   out a phone that changed networks until its dead connection times out.
 
-## 4. Proposed additions (not implemented)
+## 4. Files
+
+A server may keep encrypted files, such as videos, for owners of a license sold through
+[zkLicensing](https://zklicensing.com). Uploading needs a license, reading does not. Files
+are cut into parts of at most 4 MiB. The server knows the size of a part and which license
+uploaded it, but not its content, its kind or which parts belong together.
+
+All paths are under `/mles/v3/files/`. A part id, a claim key and a claimant are 32 random
+bytes in lower case hex. Errors are JSON: `{"error":"<code>"}`.
+
+| Request | Answer |
+|---------|--------|
+| `GET /` | `licenseApps`, `licenseNetwork`, `challenge`, `maxPart`, `quota` (bytes per license), `days` until files are deleted. Any other answer means that the server keeps no files. |
+| `POST /session` with `licenseApp`, `publicKey`, `challenge`, `signature` | `token`, `seconds`. `402 license` without a valid license, `503 license-check` if it cannot be checked now. |
+| `PUT /<id>` with `Authorization: Bearer <token>` and optionally `Mles-Claim-Hash` | `201`. `401 session`, `409 exists`, `507 quota` (of this license), `507 full` (the server). |
+| `GET /<id>` | The part. `404 not-found`, `409 claimed`. |
+| `DELETE /<id>` with `Mles-Claim-Key` and `Mles-Claimant` | `204` for the first claimant, also when repeated. `409 claimed` for any other. |
+
+**Session.** The signature is the `ActivationMessage` of the zklicensing SDK, made with the
+owner key of the license. Its nonce is the first 31 bytes of
+`SHA-256("Mles v3 files" || 0 || host || 0 || challenge)` as a little-endian number, where
+`host` is in lower case and without a port. A server therefore cannot use the answer at
+another server. The server derives the license hash from the public key and asks zkLicensing
+whether that license is valid. A challenge lives 5 minutes, a session one hour.
+
+**Claiming.** `Mles-Claim-Hash` is the SHA-256 of the claim key, in hex. A claimed part is
+deleted, but the server remembers the claimant for twice `days`. Two devices that both try
+to claim a part therefore agree on who got it, which is how a phone hands its keys over.
+
+## 5. Proposed additions (not implemented)
 
 These also change the wire format or its meaning, so they should be decided
 before v3 is declared stable.

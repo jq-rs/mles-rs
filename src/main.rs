@@ -6,7 +6,7 @@
  */
 use clap::Parser;
 use log::LevelFilter;
-use mles::ServerConfig;
+use mles::{FilesConfig, ServerConfig};
 use simple_logger::SimpleLogger;
 use std::io;
 use std::num::NonZeroU32;
@@ -18,6 +18,7 @@ const TLS_PORT: &str = "443";
 // Room for a corporate NAT or IPv6 /64 with many legit users, but well
 // below the connection-semaphore cap so no single source can starve others.
 const PER_IP_CONN_LIMIT: &str = "32";
+const LICENSE_VERIFY: &str = "https://zklicensing.com/api/verify";
 
 #[derive(Parser, Debug)]
 struct Args {
@@ -84,6 +85,37 @@ struct Args {
     /// `Access-Control-Allow-Origin: *` on JSON files. Off by default.
     #[arg(long)]
     cors: bool,
+
+    /// Directory for encrypted files (videos and phone moves) of owners of a
+    /// zkLicensing license. Needs --license-app. Omit to disable.
+    #[arg(long, requires = "license_app")]
+    files: Option<PathBuf>,
+
+    /// zkApp address of the zkLicensing app whose licenses allow uploads.
+    /// Repeat for earlier addresses of the same app, the current one first.
+    #[arg(long = "license-app")]
+    license_app: Vec<String>,
+
+    /// Where licenses are checked: GET /verify of zkLicensing, or of your own
+    /// verify service, e.g. http://localhost:8081/verify
+    #[arg(long = "license-verify", default_value = LICENSE_VERIFY)]
+    license_verify: String,
+
+    /// Mina network of the license app
+    #[arg(long = "license-network", default_value = "mainnet", value_parser = ["mainnet", "devnet"])]
+    license_network: String,
+
+    /// Megabytes that one license can keep on the server
+    #[arg(long = "files-quota", default_value = "4096", value_parser = clap::value_parser!(u64).range(1..1_000_000_000))]
+    files_quota: u64,
+
+    /// Megabytes of all files together
+    #[arg(long = "files-total", default_value = "20480", value_parser = clap::value_parser!(u64).range(1..1_000_000_000))]
+    files_total: u64,
+
+    /// Days until files are deleted
+    #[arg(long = "files-days", default_value = "30", value_parser = clap::value_parser!(u64).range(1..3650))]
+    files_days: u64,
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -107,6 +139,16 @@ async fn main() -> io::Result<()> {
         })
         .collect();
 
+    let files = args.files.map(|dir| FilesConfig {
+        dir,
+        license_apps: args.license_app,
+        license_verify: args.license_verify,
+        license_network: args.license_network,
+        quota: args.files_quota << 20,
+        total: args.files_total << 20,
+        days: args.files_days,
+    });
+
     let config = ServerConfig {
         domains: args.domains,
         email: args.email,
@@ -123,6 +165,7 @@ async fn main() -> io::Result<()> {
         per_ip_conn_limit: NonZeroU32::new(args.per_ip_limit)
             .expect("clap enforces per-ip-limit >= 1"),
         cors: args.cors,
+        files,
     };
 
     mles::run(config).await

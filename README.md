@@ -85,6 +85,29 @@ Options:
           needed by SharedArrayBuffer and WebAssembly threads), and
           Access-Control-Allow-Origin: * on JSON files. Off by default.
 
+      --files <FILES>
+          Directory for encrypted files (videos and phone moves) of owners of a
+          zkLicensing license. Needs --license-app. Omit to disable.
+
+      --license-app <LICENSE_APP>
+          zkApp address of the zkLicensing app whose licenses allow uploads
+          Repeat for earlier addresses of the same app, the current one first.
+
+      --license-verify <LICENSE_VERIFY>
+          Where licenses are checked: GET /verify of zkLicensing, or of your own
+          verify service, e.g. http://localhost:8081/verify
+          [default: https://zklicensing.com/api/verify]
+
+      --license-network <LICENSE_NETWORK>
+          Mina network of the license app: mainnet or devnet [default: mainnet]
+
+      --files-quota <MB>, --files-total <MB>
+          Megabytes that one license can keep [default: 4096], and of all files
+          together [default: 20480]
+
+      --files-days <FILES_DAYS>
+          Days until files are deleted [default: 30]
+
   -h, --help
           Print help
 ```

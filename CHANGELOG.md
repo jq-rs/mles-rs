@@ -12,6 +12,8 @@ user.
 
 Breaking: v2 (`mles-websocket`) is no longer supported, and its clients cannot connect.
 
+Encrypted file storage for owners of a zkLicensing license (`--files`, `--license-app`).
+
 Client WebSocket pings are no longer relayed to the channel or kept in history.
 
 ## [2.9.4]
