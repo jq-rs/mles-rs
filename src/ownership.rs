@@ -87,14 +87,18 @@ impl PublicKey {
         bs58::encode(b).with_check().into_string()
     }
 
-    fn fields(&self) -> [Base; 2] {
+    pub(crate) fn fields(&self) -> [Base; 2] {
         [self.x, Base::from(u64::from(is_odd(&self.y)))]
     }
 
     /// The hash under which the license of this owner is on the chain, as the
     /// decimal number that zkLicensing uses.
     pub fn license_hash(&self) -> String {
-        decimal(poseidon([Base::ZERO; 3], &self.fields()))
+        decimal(self.hash())
+    }
+
+    pub(crate) fn hash(&self) -> Base {
+        poseidon([Base::ZERO; 3], &self.fields())
     }
 
     fn of(point: Point) -> Option<Self> {
@@ -115,7 +119,7 @@ impl PublicKey {
             let r = Option::<Base>::from(Base::from_repr(b[..32].try_into().ok()?))?;
             let s = Option::<Scalar>::from(Scalar::from_repr(b[32..].try_into().ok()?))?;
             let point: Point = Option::<Affine>::from(Affine::from_xy(self.x, self.y))?.into();
-            let e = challenge(self, app, nonce, r);
+            let e = challenge(self, &activation(self, app, nonce), r);
             let found = PublicKey::of(generator() * s - point * e)?;
             Some(found.x == r && !is_odd(&found.y))
         };
@@ -126,9 +130,15 @@ impl PublicKey {
 /// Signs `nonce` for the app at `app`. `k` must be random and secret.
 pub fn sign(secret: &Scalar, app: &PublicKey, nonce: &[u8; 31], k: Scalar) -> Option<String> {
     let owner = public_key(secret)?;
+    sign_fields(secret, &activation(&owner, app, nonce), k)
+}
+
+/// Signs any message, as `Signature.create()` of o1js. `k` must be random and secret.
+pub(crate) fn sign_fields(secret: &Scalar, message: &[Base], k: Scalar) -> Option<String> {
+    let owner = public_key(secret)?;
     let r = PublicKey::of(generator() * k)?;
     let k = if is_odd(&r.y) { -k } else { k };
-    let s = challenge(&owner, app, nonce, r.x) * secret + k;
+    let s = challenge(&owner, message, r.x) * secret + k;
     let b = [&SIGNATURE_PREFIX[..], &r.x.to_repr(), &s.to_repr()].concat();
     Some(bs58::encode(b).with_check().into_string())
 }
@@ -137,15 +147,18 @@ pub fn public_key(secret: &Scalar) -> Option<PublicKey> {
     PublicKey::of(generator() * secret)
 }
 
-fn challenge(owner: &PublicKey, app: &PublicKey, nonce: &[u8; 31], r: Base) -> Scalar {
+fn activation(owner: &PublicKey, app: &PublicKey, nonce: &[u8; 31]) -> [Base; 5] {
     let [app_x, app_odd] = app.fields();
-    let license = poseidon([Base::ZERO; 3], &owner.fields());
     let mut n = [0; 32];
     n[..31].copy_from_slice(nonce);
     let nonce = Base::from_repr(n).expect("31 bytes are always in the field");
     let tag = Base::from(TAG_ACTIVATION);
-    let message = [tag, license, nonce, app_x, app_odd, owner.x, owner.y, r];
-    let h = poseidon(SIGNATURE_STATE.map(Base::from_raw), &message);
+    [tag, owner.hash(), nonce, app_x, app_odd]
+}
+
+fn challenge(owner: &PublicKey, message: &[Base], r: Base) -> Scalar {
+    let input = [message, &[owner.x, owner.y, r]].concat();
+    let h = poseidon(SIGNATURE_STATE.map(Base::from_raw), &input);
     // The scalar field is the larger one
     Scalar::from_repr(h.to_repr()).expect("the hash is in the scalar field")
 }

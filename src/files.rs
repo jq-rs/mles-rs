@@ -18,6 +18,7 @@ use hyper_rustls::HttpsConnector;
 use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::rt::TokioExecutor;
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io;
@@ -61,7 +62,8 @@ pub struct FilesConfig {
     /// zkApp addresses of the zkLicensing apps whose licenses are accepted,
     /// the current one first
     pub license_apps: Vec<String>,
-    /// `GET /verify` of zkLicensing, or of a verify service of your own
+    /// `GET /verify` of zkLicensing, or of a verify service of your own. The
+    /// devices of a license are at `/license/<app>/<hash>` below it.
     pub license_verify: String,
     /// `mainnet` or `devnet`
     pub license_network: String,
@@ -136,6 +138,9 @@ struct Login {
     public_key: String,
     challenge: String,
     signature: String,
+    /// The key of the device, and its signature like the one of the owner
+    device_key: Option<String>,
+    device_signature: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -143,8 +148,61 @@ struct Login {
 struct Session {
     token: String,
     seconds: u64,
+    #[serde(flatten)]
+    license: License,
+}
+
+/// The license is good, but this device is not one of its devices.
+#[derive(Serialize)]
+struct NoDevice {
+    error: &'static str,
+    #[serde(flatten)]
+    license: License,
+}
+
+/// What a client is told about its license.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct License {
     #[serde(skip_serializing_if = "Option::is_none")]
     license_expires: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    devices: Option<Devices>,
+}
+
+/// The devices of a license that has a limit for them. A client needs all of
+/// this to sign a change.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Devices {
+    license_app: String,
+    cap: u32,
+    expiry_slot: u64,
+    current_slot: u64,
+    slots: Vec<Slot>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Slot {
+    slot_index: u32,
+    /// "0" if it is free
+    device_commitment: String,
+    bound_at_slot: u64,
+    freed_at_slot: u64,
+}
+
+/// The license as it is on the chain.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Record {
+    found: bool,
+    #[serde(default)]
+    expiry_slot: u64,
+    #[serde(default)]
+    device_cap: u32,
+    #[serde(default)]
+    devices: Vec<Option<Slot>>,
 }
 
 #[derive(Deserialize)]
@@ -154,6 +212,8 @@ struct Verified {
     /// ISO 8601. Anything else is not worth refusing a valid license for.
     #[serde(default)]
     expires_at: serde_json::Value,
+    #[serde(default)]
+    current_slot: u64,
 }
 
 impl Files {
@@ -240,14 +300,15 @@ impl Files {
     }
 
     fn info(&self) -> Answer {
-        json(&Info {
+        let info = Info {
             license_apps: &self.config.license_apps,
             license_network: &self.config.license_network,
             challenge: self.token(CHALLENGE, &[0; 32]),
             max_part: MAX_PART,
             quota: self.config.quota,
             days: self.config.days,
-        })
+        };
+        json(StatusCode::OK, &info)
     }
 
     /// `expiry || content || mac`. Challenges have zeros as their content.
@@ -298,11 +359,60 @@ impl Files {
             return Err(NO_LICENSE);
         }
         let expires = verified.expires_at.as_str().filter(|s| s.len() <= 40);
-        json(&Session {
+        let current = verified.current_slot;
+        let devices = self.devices(&login.license_app, &license, current).await?;
+        let told = License {
+            license_expires: expires.map(String::from),
+            devices,
+        };
+        if let Some(devices) = &told.devices {
+            let device = login.device_key.as_deref();
+            let device = device.and_then(PublicKey::from_base58);
+            let signature = login.device_signature.as_deref().unwrap_or_default();
+            let device = device.filter(|d| d.verify(app, &nonce, signature));
+            let device = device.map(|d| d.license_hash());
+            let mut slots = devices.slots.iter();
+            if !slots.any(|s| Some(&s.device_commitment) == device.as_ref()) {
+                let refusal = NoDevice {
+                    error: "device",
+                    license: told,
+                };
+                return json(StatusCode::FORBIDDEN, &refusal);
+            }
+        }
+        let session = Session {
             token: self.token(SESSION, &sha256(&[license.as_bytes()])),
             seconds: SESSION.as_secs(),
-            license_expires: expires.map(String::from),
-        })
+            license: told,
+        };
+        json(StatusCode::OK, &session)
+    }
+
+    /// The devices of a valid license, or `None` if it has no limit for them.
+    async fn devices(&self, app: &str, hash: &str, current: u64) -> Result<Option<Devices>, Fail> {
+        // When the vendor's app moves to a new address, its licenses move along
+        // and only change there
+        let live = &*self.config.license_apps[0];
+        let mut found = None;
+        for app in [live, app] {
+            let base = self.config.license_verify.trim_end_matches('/');
+            let network = &self.config.license_network;
+            let uri = format!("{base}/license/{app}/{hash}?network={network}");
+            let record: Record = self.ask(&uri).await?;
+            if record.found {
+                found = Some((app, record));
+                break;
+            }
+        }
+        // It was valid a moment ago
+        let (app, record) = found.ok_or(NO_CHECK)?;
+        Ok((record.device_cap > 0).then(|| Devices {
+            license_app: app.into(),
+            cap: record.device_cap,
+            expiry_slot: record.expiry_slot,
+            current_slot: current,
+            slots: record.devices.into_iter().flatten().collect(),
+        }))
     }
 
     async fn check_license(&self, app: &str, license: &str) -> Result<Verified, Fail> {
@@ -311,6 +421,10 @@ impl Files {
             "{}?licenseHash={license}&zkAppAddress={app}&network={}",
             self.config.license_verify, self.config.license_network
         );
+        self.ask(&uri).await
+    }
+
+    async fn ask<T: DeserializeOwned>(&self, uri: &str) -> Result<T, Fail> {
         let ask = async {
             let _permit = self.checks.acquire().await.ok()?;
             let answer = self.client.get(uri.parse().ok()?).await;
@@ -324,7 +438,7 @@ impl Files {
                 log::warn!("License check: {status}");
                 return None;
             }
-            serde_json::from_slice::<Verified>(&body).ok()
+            serde_json::from_slice(&body).ok()
         };
         match tokio::time::timeout(LICENSE_TIMEOUT, ask).await {
             Ok(Some(v)) => Ok(v),
@@ -593,9 +707,9 @@ fn reply(status: StatusCode, body: Bytes) -> Answer {
         .map_err(|_| BROKEN)
 }
 
-fn json(value: &impl Serialize) -> Answer {
+fn json(status: StatusCode, value: &impl Serialize) -> Answer {
     let body = serde_json::to_vec(value).map_err(|_| BROKEN)?;
-    let mut reply = reply(StatusCode::OK, body.into())?;
+    let mut reply = reply(status, body.into())?;
     let json = "application/json".parse().map_err(|_| BROKEN)?;
     reply.headers_mut().insert("Content-Type", json);
     Ok(reply)
@@ -671,22 +785,49 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     const APP: &str = "B62qr9CnY6jz2Zu9fXF347yvArXHyDrEY3v6WLWMeNaPpKx95GaL24U";
+    /// Where the vendor's app moved to
+    const LIVE_APP: &str = "B62qkungXG24iyTgYUy8SyeWNdwQqUNFEBkM77hKFfaXgwKz2unMScj";
     const HOST: &str = "mles.test";
     const EXPIRES: &str = "2027-01-31T12:00:00.000Z";
 
-    /// Accepts one license, as a verify service would.
-    async fn verifier(good: String, asked: Arc<AtomicUsize>) -> String {
-        let route = warp::path("verify")
+    /// Accepts one license, as a verify service would. Its devices are limited
+    /// if it has `devices`, which are under the first address only.
+    async fn verifier(
+        good: String,
+        asked: Arc<AtomicUsize>,
+        devices: Option<serde_json::Value>,
+    ) -> String {
+        let hash = good.clone();
+        let record = warp::path!("verify" / "license" / String / String)
+            .and(warp::query::<HashMap<String, String>>())
+            .map(move |app, license, q: HashMap<String, String>| {
+                assert_eq!((&license, &*q["network"]), (&hash, "devnet"));
+                let record = match &devices {
+                    None => serde_json::json!({"found": app == APP}),
+                    Some(devices) => serde_json::json!({
+                        "found": app == LIVE_APP,
+                        "expirySlot": 9000,
+                        "deviceCap": 3,
+                        "devices": devices,
+                    }),
+                };
+                warp::reply::json(&record)
+            });
+        let verify = warp::path!("verify")
             .and(warp::query::<HashMap<String, String>>())
             .map(move |q: HashMap<String, String>| {
                 asked.fetch_add(1, Ordering::SeqCst);
                 assert_eq!((&*q["zkAppAddress"], &*q["network"]), (APP, "devnet"));
                 let valid = q["licenseHash"] == good;
-                warp::reply::json(&serde_json::json!({"valid": valid, "expiresAt": EXPIRES}))
+                warp::reply::json(&serde_json::json!({
+                    "valid": valid,
+                    "expiresAt": EXPIRES,
+                    "currentSlot": 8000,
+                }))
             });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        tokio::spawn(warp::serve(route).incoming(listener).run());
+        tokio::spawn(warp::serve(verify.or(record)).incoming(listener).run());
         format!("http://{addr}/verify")
     }
 
@@ -701,8 +842,20 @@ mod tests {
     impl Test {
         async fn new(quota: u64) -> Self {
             let good = public_key(&Scalar::from(42)).unwrap().license_hash();
-            let url = verifier(good, Arc::default()).await;
+            let url = verifier(good, Arc::default(), None).await;
             Self::with(url, quota)
+        }
+
+        /// With a license that has a place for three devices.
+        async fn with_devices(devices: serde_json::Value) -> Self {
+            let good = public_key(&Scalar::from(42)).unwrap().license_hash();
+            let url = verifier(good, Arc::default(), Some(devices)).await;
+            let dir = tempfile::tempdir().unwrap();
+            let mut config = config(dir.path().into(), url, 1 << 30);
+            config.license_apps.insert(0, LIVE_APP.into());
+            let files = Files::open(config, &[HOST.into()]).unwrap();
+            let routes = create_file_routes(files.clone());
+            Test { files, routes, dir }
         }
 
         fn with(license_verify: String, quota: u64) -> Self {
@@ -724,19 +877,35 @@ mod tests {
         }
 
         async fn login(&self, secret: u64, signed_host: &str) -> Reply {
+            self.login_from(None, secret, signed_host).await
+        }
+
+        /// `device` has the secret of the claimed device and of the signing one.
+        async fn login_from(
+            &self,
+            device: Option<(u64, u64)>,
+            secret: u64,
+            signed_host: &str,
+        ) -> Reply {
             let info = self.request("GET", "").reply(&self.routes).await;
             let info: serde_json::Value = serde_json::from_slice(info.body()).unwrap();
             let challenge = info["challenge"].as_str().unwrap();
             let secret = Scalar::from(secret);
-            let app = PublicKey::from_base58(info["licenseApps"][0].as_str().unwrap()).unwrap();
+            let app = PublicKey::from_base58(APP).unwrap();
             let nonce = nonce(signed_host, challenge);
             let signature = sign(&secret, &app, &nonce, Scalar::from(77)).unwrap();
-            let login = serde_json::json!({
+            let mut login = serde_json::json!({
                 "licenseApp": APP,
                 "publicKey": public_key(&secret).unwrap().to_base58(),
                 "challenge": challenge,
                 "signature": signature,
             });
+            if let Some((claimed, signing)) = device {
+                let key = public_key(&Scalar::from(claimed)).unwrap().to_base58();
+                let signature = sign(&Scalar::from(signing), &app, &nonce, Scalar::from(78));
+                login["deviceKey"] = key.into();
+                login["deviceSignature"] = signature.into();
+            }
             let request = self.request("POST", "session");
             request.body(login.to_string()).reply(&self.routes).await
         }
@@ -880,6 +1049,43 @@ mod tests {
             code(&t.login(42, HOST).await),
             (503, "license-check".into())
         );
+    }
+
+    #[tokio::test]
+    async fn only_devices_of_the_license_upload() {
+        let device = public_key(&Scalar::from(5)).unwrap().license_hash();
+        let slot = |i, commitment: &str, bound, freed| {
+            serde_json::json!({
+                "slotIndex": i, "deviceCommitment": commitment,
+                "boundAtSlot": bound, "freedAtSlot": freed,
+            })
+        };
+        let slots = serde_json::json!([slot(0, "0", 10, 20), null, slot(2, &device, 30, 0)]);
+        let t = Test::with_devices(slots).await;
+        let told = serde_json::json!({
+            "licenseApp": LIVE_APP, "cap": 3, "expirySlot": 9000, "currentSlot": 8000,
+            "slots": [slot(0, "0", 10, 20), slot(2, &device, 30, 0)],
+        });
+
+        let good = t.login_from(Some((5, 5)), 42, HOST).await;
+        assert_eq!(good.status(), 200);
+        let good: serde_json::Value = serde_json::from_slice(good.body()).unwrap();
+        assert_eq!(good["devices"], told);
+        let token = format!("Bearer {}", good["token"].as_str().unwrap());
+        assert_eq!(t.put(&token, 1, b"x", None).await.status(), 201);
+
+        // No device, another one, and one that only knows the public key of ours
+        for device in [None, Some((6, 6)), Some((5, 6))] {
+            let bad = t.login_from(device, 42, HOST).await;
+            assert_eq!(code(&bad), (403, "device".into()));
+            let bad: serde_json::Value = serde_json::from_slice(bad.body()).unwrap();
+            assert_eq!(bad["devices"], told);
+            assert_eq!(bad["licenseExpires"], EXPIRES);
+            assert!(bad.get("token").is_none());
+        }
+        // A device alone is no license
+        let bad = t.login_from(Some((5, 5)), 43, HOST).await;
+        assert_eq!(code(&bad), (402, "license".into()));
     }
 
     #[tokio::test]

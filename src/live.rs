@@ -15,8 +15,9 @@
 //! It listens at 127.0.0.1:18080, or at the port in `MLES_LIVE_PORT`.
 
 use crate::{FilesConfig, files, websocket};
-use serde_json::json;
+use serde_json::{Value, json};
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use warp::Filter;
@@ -51,9 +52,33 @@ async fn serve() {
             warp::reply::json(&json!({
                 "valid": query.get("licenseHash").is_some_and(|h| h == LICENSE_HASH),
                 "expiresAt": "2030-01-02T03:04:05.000Z",
+                "currentSlot": 800_000,
             }))
         });
+    // The license is for three devices. `POST /verify/devices` puts one in a slot, or frees it.
+    let slot =
+        |i| json!({"slotIndex": i, "deviceCommitment": "0", "boundAtSlot": 0, "freedAtSlot": 0});
+    let slots = Arc::new(Mutex::new([0, 1, 2].map(slot)));
+    let devices = slots.clone();
+    let record = warp::path!("verify" / "license" / String / String).map(move |_, _| {
+        warp::reply::json(&json!({
+            "found": true,
+            "expirySlot": 900_000,
+            "deviceCap": 3,
+            "devices": *devices.lock().unwrap(),
+        }))
+    });
+    let change = warp::post()
+        .and(warp::path!("verify" / "devices"))
+        .and(warp::body::json())
+        .map(move |device: Value| {
+            let index = device["slotIndex"].as_u64().unwrap() as usize;
+            slots.lock().unwrap()[index] = device;
+            "ok"
+        });
     let routes = websocket::create_ws_handler(tx)
+        .or(change)
+        .or(record)
         .or(verify)
         .or(files::create_file_routes(files))
         .or(warp::path::end().map(|| "Mles for tests"));

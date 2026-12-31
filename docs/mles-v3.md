@@ -93,7 +93,7 @@ bytes in lower case hex. Errors are JSON: `{"error":"<code>"}`.
 | Request | Answer |
 |---------|--------|
 | `GET /` | `licenseApps`, `licenseNetwork`, `challenge`, `maxPart`, `quota` (bytes per license), `days` until files are deleted. Any other answer means that the server keeps no files. |
-| `POST /session` with `licenseApp`, `publicKey`, `challenge`, `signature` | `token`, `seconds`, and `licenseExpires` (ISO 8601) if the license ends. `402 license` without a valid license, `503 license-check` if it cannot be checked now. |
+| `POST /session` with `licenseApp`, `publicKey`, `challenge`, `signature` and optionally `deviceKey`, `deviceSignature` | `token`, `seconds`, and `licenseExpires` (ISO 8601) if the license ends. `402 license` without a valid license, `403 device` if this device is not one of its devices, `503 license-check` if it cannot be checked now. |
 | `PUT /<id>` with `Authorization: Bearer <token>` and optionally `Mles-Claim-Hash` | `201`. `401 session`, `409 exists`, `507 quota` (of this license), `507 full` (the server). |
 | `GET /<id>` | The part. `404 not-found`, `409 claimed`. |
 | `DELETE /<id>` with `Mles-Claim-Key` and `Mles-Claimant` | `204` for the first claimant, also when repeated. `409 claimed` for any other. |
@@ -104,6 +104,18 @@ owner key of the license. Its nonce is the first 31 bytes of
 `host` is in lower case and without a port. A server therefore cannot use the answer at
 another server. The server derives the license hash from the public key and asks zkLicensing
 whether that license is valid. A challenge lives 5 minutes, a session one hour.
+
+**Devices.** If the vendor's app has a device limit (`deviceCap` above 0 at registration), a
+license has that many device slots on the chain. A device has a random key of its own, and
+the slot holds the hash of its public key, made like the license hash. The device signs the
+same message as the owner, with its own key and hash, and sends `deviceKey` and
+`deviceSignature`. A session needs both the license and one of its slots. The answer to
+`POST /session`, also `403 device`, then has `devices`: `licenseApp` (the address where the
+license is now), `cap`, `expirySlot`, `currentSlot` and `slots` as zkLicensing gives them.
+That is what a client needs to sign a change of a slot. The change itself goes to
+zkLicensing, not to this server. A freed device keeps its session until that ends.
+
+The server reads the slots at `<license-verify>/license/<licenseApp>/<license hash>`.
 
 **Claiming.** `Mles-Claim-Hash` is the SHA-256 of the claim key, in hex. A claimed part is
 deleted, but the server remembers the claimant for twice `days`. Two devices that both try
