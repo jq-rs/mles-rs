@@ -144,8 +144,7 @@ pub async fn run(config: ServerConfig) -> io::Result<()> {
     }
 
     // Create WebSocket handler
-    let ws = websocket::create_ws_handler(tx.clone(), websocket::Version::V2)
-        .or(websocket::create_ws_handler(tx.clone(), websocket::Version::V3));
+    let ws = websocket::create_ws_routes(tx.clone());
 
     let compression_cache = cache::create_cache(max_cache_size_mb);
     // Create HTTP file serving routes with configured cache size. Per-request

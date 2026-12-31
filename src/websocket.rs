@@ -217,15 +217,21 @@ pub(crate) fn spawn_event_loop(mut rx: ReceiverStream<WsEvent>, limit: u32) {
     });
 }
 
-pub(crate) fn create_ws_handler(
+/// Routes for all supported protocol versions
+pub(crate) fn create_ws_routes(
+    tx: Sender<WsEvent>,
+) -> impl warp::Filter<Extract = (impl warp::Reply,), Error = warp::Rejection> + Clone {
+    create_ws_handler(tx.clone(), Version::V2).or(create_ws_handler(tx, Version::V3))
+}
+
+fn create_ws_handler(
     tx_clone: Sender<WsEvent>,
     version: Version,
 ) -> impl warp::Filter<Extract = (impl warp::Reply,), Error = warp::Rejection> + Clone {
-    warp::ws()
-        .and(warp::header::exact(
-            "Sec-WebSocket-Protocol",
-            version.subprotocol(),
-        ))
+    // The version comes first: warp::ws() takes the connection out of the
+    // request, so routes tried after it could not upgrade any more.
+    warp::header::exact("Sec-WebSocket-Protocol", version.subprotocol())
+        .and(warp::ws())
         .map(move |ws: warp::ws::Ws| {
             let tx_inner = tx_clone.clone();
             ws.on_upgrade(move |websocket| {
@@ -399,7 +405,11 @@ pub(crate) fn create_ws_handler(
                     while !is_closed_ping.load(Ordering::SeqCst) {
                         interval.tick().await;
 
-                        if tx2_inner.send(Some(Ok(Message::ping(Vec::new())))).await.is_err() {
+                        if tx2_inner
+                            .send(Some(Ok(Message::ping(Vec::new()))))
+                            .await
+                            .is_err()
+                        {
                             break;
                         }
 
@@ -472,7 +482,7 @@ mod tests {
     async fn join(tx: &Sender<WsEvent>, version: Version, uid: &str, channel: &str) -> WsClient {
         let mut client = warp::test::ws()
             .header("Sec-WebSocket-Protocol", version.subprotocol())
-            .handshake(create_ws_handler(tx.clone(), version))
+            .handshake(create_ws_routes(tx.clone()))
             .await
             .expect("handshake");
         client
@@ -503,7 +513,10 @@ mod tests {
         let mut bob = join(&tx, Version::V3, "bob", "ch").await;
         alice.send(Message::binary(b"\x01typing".to_vec())).await;
         alice.send(Message::binary(b"\x00hello".to_vec())).await;
-        assert_eq!(bytes(&drain(&mut bob).await), [&b"\x01typing"[..], b"\x00hello"]);
+        assert_eq!(
+            bytes(&drain(&mut bob).await),
+            [&b"\x01typing"[..], b"\x00hello"]
+        );
 
         let mut carol = join(&tx, Version::V3, "carol", "ch").await;
         assert_eq!(bytes(&drain(&mut carol).await), [&b"\x00hello"[..]]);
@@ -617,7 +630,11 @@ mod tests {
             drain(&mut bob).await;
             alice.send(Message::ping(b"p".to_vec())).await;
             alice.send(Message::binary(b"\x00after".to_vec())).await;
-            assert_eq!(bytes(&drain(&mut bob).await), [&b"\x00after"[..]], "{version:?}");
+            assert_eq!(
+                bytes(&drain(&mut bob).await),
+                [&b"\x00after"[..]],
+                "{version:?}"
+            );
         }
     }
 }
