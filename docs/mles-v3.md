@@ -1,6 +1,6 @@
 # Mles protocol v3 (draft)
 
-Status: draft. The server implements sections 1 to 4. Section 5 is proposed.
+Status: draft. The server implements sections 1 to 3. Section 4 is proposed.
 
 v3 lets a client mark a frame as *ephemeral*: the server relays it but never
 keeps it in history. This is for data that is stale within a second, such as
@@ -14,8 +14,8 @@ server that would silently store everything:
 
     Sec-WebSocket-Protocol: mles-websocket-v3
 
-A server without v3 refuses the handshake. `mles-websocket` still means v2 and
-v2 clients need no change. The new subprotocol name is not registered with IANA.
+A server without v3 refuses the handshake, and this server refuses v2
+(`mles-websocket`). The new subprotocol name is not registered with IANA.
 
 The first frame is the same JSON text header as in v2:
 
@@ -36,22 +36,16 @@ frames unchanged, including the type byte.
 
 ## 3. Delivery
 
-- Stored frames are delivered as in v2.
+- Stored frames are relayed in order and replayed to clients that join later.
 - Ephemeral frames are best effort. The server drops one instead of waiting when
   a receiver is behind, so each must be useful without the previous ones.
 - Join headers are not stored or replayed. In v2 each reconnect uses a slot.
 - WebSocket pings are answered and are neither relayed nor stored.
-
 - The newest connection wins. If the same uid joins a channel again, the server closes
   the older connection and serves the new one. In v2 the new one is refused, which locks
   out a phone that changed networks until its dead connection times out.
 
-## 4. Coexistence with v2
-
-A v2 channel and a v3 channel with the same name are different channels. The
-server never bridges them.
-
-## 5. Proposed additions (not implemented)
+## 4. Proposed additions (not implemented)
 
 These also change the wire format or its meaning, so they should be decided
 before v3 is declared stable.

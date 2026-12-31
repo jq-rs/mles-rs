@@ -5,11 +5,11 @@ Mles (_Modern Lightweight channEl Service_) is a client-server data distribution
 
 Please check https://mles.io and https://mles.io/blog.html for a generic overview of Mles and [/c/mles](https://lemmy.world/c/mles) for the latest news.
 
-A draft of protocol v3, which adds frames that are not kept in history, is in [docs/mles-v3.md](docs/mles-v3.md).
+The server speaks Mles protocol v3 only, see [docs/mles-v3.md](docs/mles-v3.md). Clients made for v2 (`mles-websocket`) need server version 2.9.
 
-## Mles v2 protocol overview
+## Mles protocol overview
 
-Mles clients connect to a Mles server using Mles protocol header first frame (uid, channel, optional auth) value triplet on a TLS [1] WebSocket [2] session where the triplet is encapsulated in JavaScript Object Notation (JSON). A Mles client first subscribes to a channel by sending the correct Mles protocol header first frame value triplet (uid, channel, optional auth) where the channel specifies the channel to publish/subscribe. The auth MAY be included in case authentication is needed on top of WebSocket TLS. A Mles client MUST set Sec-WebSocket-Protocol subprotocol to "mles-websocket" [3] to be able to establish a connection with a Mles server successfully.
+Mles clients connect to a Mles server using Mles protocol header first frame (uid, channel, optional auth) value triplet on a TLS [1] WebSocket [2] session where the triplet is encapsulated in JavaScript Object Notation (JSON). A Mles client first subscribes to a channel by sending the correct Mles protocol header first frame value triplet (uid, channel, optional auth) where the channel specifies the channel to publish/subscribe. The auth MAY be included in case authentication is needed on top of WebSocket TLS. A Mles client MUST set Sec-WebSocket-Protocol subprotocol to "mles-websocket-v3" [3] to be able to establish a connection with a Mles server successfully.
 
 The Mles server verifies the Mles protocol header first frame and then joins the Mles client to the selected channel. Every channel uses its own context and is independent of other channels: therefore a TLS session per (uid, channel) pair is always used. After joining, the Mles server distributes the value triplet between all clients on the same channel. If a Mles client wants to depart from a channel, it just closes the WebSocket TLS session. If a Mles client does not want to receive any message, it just closes the WebSocket TLS session receive side.
 
@@ -158,15 +158,15 @@ mles \
 
 ## Example clients
 
-An example client session with `websocat` looks like this:
+After the header, clients send binary frames whose first byte tells whether the server keeps them in history:
 
-```bash
-% websocat wss://mles.io --header "Sec-WebSocket-Protocol: mles-websocket"
-{ "uid":"alice", "channel":"example" }
-Hello Bob!
+```
+{ "uid":"alice", "channel":"example" }    text frame
+0x00 Hello Bob!                           binary frame, kept in history
+0x01 Hello Bo                             binary frame, relayed only
 ```
 
-[mles-client](https://github.com/jq-rs/mles-client) is another example. It also includes a proxy implementation which can be used to connect channels of several servers together in a distributed manner.
+[mles-client](https://github.com/jq-rs/mles-client) is an example client for v2. It also includes a proxy implementation which can be used to connect channels of several servers together in a distributed manner.
 
 ## Existing client implementations over Mles (WebSocket) protocol
 

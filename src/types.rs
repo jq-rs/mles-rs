@@ -33,26 +33,18 @@ pub(crate) enum Delivery {
     Ephemeral,
 }
 
-/// Tells apart connections of the same user on the same channel.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Session {
-    pub(crate) id: u64,
-    /// Whether it takes over from an older connection instead of being refused.
-    pub(crate) replaces: bool,
-}
-
+/// Events carry the user, the channel and, where a user may have several
+/// connections, the number of the connection.
 #[derive(Debug)]
 pub(crate) enum WsEvent {
     Init(
         u64,
         u64,
         Sender<Option<Result<Message, warp::Error>>>,
-        oneshot::Sender<u64>,
-        Message,
-        Delivery,
-        Session,
+        oneshot::Sender<()>,
+        u64,
     ),
     Msg(u64, u64, Message, Delivery),
-    Logoff(u64, u64, Session),
+    Logoff(u64, u64, u64),
 }
 
