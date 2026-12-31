@@ -42,6 +42,10 @@ frames unchanged, including the type byte.
 - Join headers are not stored or replayed. In v2 each reconnect uses a slot.
 - WebSocket pings are answered and are neither relayed nor stored.
 
+- The newest connection wins. If the same uid joins a channel again, the server closes
+  the older connection and serves the new one. In v2 the new one is refused, which locks
+  out a phone that changed networks until its dead connection times out.
+
 ## 4. Coexistence with v2
 
 A v2 channel and a v3 channel with the same name are different channels. The
@@ -52,12 +56,9 @@ server never bridges them.
 These also change the wire format or its meaning, so they should be decided
 before v3 is declared stable.
 
-1. **Newest connection wins.** The server refuses a second connection with the
-   same (uid, channel). After a phone changes network, its dead connection can
-   block it for about 1.5 minutes, until the server gives up on pings.
-2. **End-of-history marker.** One server frame after replay, so clients need not
+1. **End-of-history marker.** One server frame after replay, so clients need not
    guess with timers when they have caught up.
-3. **Resume position.** Stored frames get a sequence number and a client asks for
+2. **Resume position.** Stored frames get a sequence number and a client asks for
    those after the last one it has. Today every reconnect replays everything.
-4. **Size limits.** A maximum frame size, and a history limit in bytes as well as
+3. **Size limits.** A maximum frame size, and a history limit in bytes as well as
    in frames.

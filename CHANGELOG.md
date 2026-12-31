@@ -7,7 +7,8 @@ and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.
 ## [Unreleased]
 
 Draft Mles protocol v3 (`mles-websocket-v3`), see docs/mles-v3.md: ephemeral frames
-are relayed but not kept in history. v2 clients keep working.
+are relayed but not kept in history, and a new connection replaces an older one of the
+same user. v2 clients keep working.
 
 Client WebSocket pings are no longer relayed to the channel or kept in history.
 

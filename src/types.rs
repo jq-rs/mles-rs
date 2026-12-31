@@ -33,6 +33,14 @@ pub(crate) enum Delivery {
     Ephemeral,
 }
 
+/// Tells apart connections of the same user on the same channel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Session {
+    pub(crate) id: u64,
+    /// Whether it takes over from an older connection instead of being refused.
+    pub(crate) replaces: bool,
+}
+
 #[derive(Debug)]
 pub(crate) enum WsEvent {
     Init(
@@ -42,8 +50,9 @@ pub(crate) enum WsEvent {
         oneshot::Sender<u64>,
         Message,
         Delivery,
+        Session,
     ),
     Msg(u64, u64, Message, Delivery),
-    Logoff(u64, u64),
+    Logoff(u64, u64, Session),
 }
 

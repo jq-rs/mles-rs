@@ -5,7 +5,7 @@
  *  Copyright (C) 2023-2025  Mles developers
  */
 use crate::auth::verify_auth;
-use crate::types::{ChannelInfo, Delivery, MlesHeader, WsEvent};
+use crate::types::{ChannelInfo, Delivery, MlesHeader, Session, WsEvent};
 use futures_util::{SinkExt, StreamExt};
 use siphasher::sip::SipHasher;
 use std::collections::HashMap;
@@ -25,6 +25,8 @@ use warp::ws::Message;
 
 pub(crate) const ACCEPTED_PROTOCOL: &str = "mles-websocket";
 pub(crate) const ACCEPTED_PROTOCOL_V3: &str = "mles-websocket-v3";
+
+static NEXT_SESSION: AtomicU64 = AtomicU64::new(0);
 
 /// First byte of every v3 binary frame. Frames are relayed with it intact.
 const V3_FRAME_STORED: u8 = 0x00;
@@ -98,7 +100,7 @@ pub(crate) fn add_message(msg: Message, limit: u32, queue: &mut VecDeque<Message
 pub(crate) fn spawn_event_loop(mut rx: ReceiverStream<WsEvent>, limit: u32) {
     tokio::spawn(async move {
         type WsSender = Sender<Option<Result<Message, warp::Error>>>;
-        type ChannelSenders = HashMap<u64, WsSender>;
+        type ChannelSenders = HashMap<u64, (Session, WsSender)>;
 
         let mut msg_db: HashMap<u64, ChannelInfo> = HashMap::new();
         let mut ch_db: HashMap<u64, ChannelSenders> = HashMap::new();
@@ -127,11 +129,18 @@ pub(crate) fn spawn_event_loop(mut rx: ReceiverStream<WsEvent>, limit: u32) {
                 // Handle websocket events
                 Some(event) = rx.next() => {
                     match event {
-                        WsEvent::Init(h, ch, tx2, err_tx, msg, delivery) => {
+                        WsEvent::Init(h, ch, tx2, err_tx, msg, delivery, session) => {
                             if !ch_db.contains_key(&ch) {
                                 ch_db.entry(ch).or_default();
                             }
                             if let Some(uid_db) = ch_db.get_mut(&ch) {
+                                if session.replaces
+                                    && let Some((_, old)) = uid_db.remove(&h)
+                                {
+                                    log::info!("Replacing {h:x} in {ch:x}");
+                                    // It is probably dead, so do not wait for it
+                                    let _ = old.try_send(Some(Ok(Message::close())));
+                                }
                                 if let Entry::Vacant(e) = uid_db.entry(h) {
                                     // Initialize or update channel info
                                     let channel_info = msg_db.entry(ch).or_insert(ChannelInfo {
@@ -139,7 +148,7 @@ pub(crate) fn spawn_event_loop(mut rx: ReceiverStream<WsEvent>, limit: u32) {
                                         last_activity: SystemTime::now(),
                                     });
 
-                                    e.insert(tx2.clone());
+                                    e.insert((session, tx2.clone()));
                                     log::info!("Added {h:x} into {ch:x}");
 
                                     // Send confirmation through err_tx
@@ -166,8 +175,10 @@ pub(crate) fn spawn_event_loop(mut rx: ReceiverStream<WsEvent>, limit: u32) {
                             }
                         }
                         WsEvent::Msg(h, ch, msg, delivery) => {
+                            // A replaced connection may still have frames in flight.
+                            // They were sent before the new one, so they count.
                             if let Some(uid_db) = ch_db.get(&ch) {
-                                for (_, tx) in uid_db.iter().filter(|(xh, _)| **xh != h) {
+                                for (_, (_, tx)) in uid_db.iter().filter(|(xh, _)| **xh != h) {
                                     if delivery == Delivery::Ephemeral {
                                         // A newer one follows soon, so never wait for a slow receiver
                                         if let Err(err) = tx.try_send(Some(Ok(msg.clone()))) {
@@ -188,8 +199,10 @@ pub(crate) fn spawn_event_loop(mut rx: ReceiverStream<WsEvent>, limit: u32) {
                                 }
                             }
                         }
-                        WsEvent::Logoff(h, ch) => {
-                            if let Some(uid_db) = ch_db.get_mut(&ch) {
+                        WsEvent::Logoff(h, ch, session) => {
+                            if let Some(uid_db) = ch_db.get_mut(&ch)
+                                && uid_db.get(&h).is_some_and(|(s, _)| *s == session)
+                            {
                                 uid_db.remove(&h);
                                 if uid_db.is_empty() {
                                     ch_db.remove(&ch);
@@ -216,6 +229,12 @@ pub(crate) fn create_ws_handler(
         .map(move |ws: warp::ws::Ws| {
             let tx_inner = tx_clone.clone();
             ws.on_upgrade(move |websocket| {
+                let session = Session {
+                    id: NEXT_SESSION.fetch_add(1, Ordering::Relaxed),
+                    // A phone that changed networks must not wait for its dead
+                    // connection to time out. v2 refuses the new one instead.
+                    replaces: version == Version::V3,
+                };
                 let (tx2, rx2) = mpsc::channel::<Option<Result<Message, warp::Error>>>(WS_BUF);
                 let (err_tx, err_rx) = oneshot::channel();
                 let mut rx2 = ReceiverStream::new(rx2);
@@ -287,6 +306,7 @@ pub(crate) fn create_ws_handler(
                                         err_tx,
                                         msg,
                                         version.join_delivery(),
+                                        session,
                                     ))
                                     .await
                                 {
@@ -425,7 +445,7 @@ pub(crate) fn create_ws_handler(
                     let hval = h.load(Ordering::SeqCst);
                     let chval = ch.load(Ordering::SeqCst);
                     if hval != 0 && chval != 0 {
-                        let _ = tx_inner.send(WsEvent::Logoff(hval, chval)).await;
+                        let _ = tx_inner.send(WsEvent::Logoff(hval, chval, session)).await;
                         h.store(0, Ordering::SeqCst);
                         ch.store(0, Ordering::SeqCst);
                     }
@@ -538,6 +558,54 @@ mod tests {
         old.send(Message::binary(b"old".to_vec())).await;
         assert!(drain(&mut old).await.is_empty());
         assert!(drain(&mut new).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn v3_newest_connection_wins() {
+        let tx = server(200);
+        let mut bob = join(&tx, Version::V3, "bob", "ch").await;
+        let mut old = join(&tx, Version::V3, "alice", "ch").await;
+        let mut new = join(&tx, Version::V3, "alice", "ch").await;
+        old.recv_closed().await.expect("the old one is closed");
+        drop(old);
+        // The logoff of the old one must not remove the new one
+        time::sleep(Duration::from_millis(100)).await;
+        bob.send(Message::binary(b"\x00to alice".to_vec())).await;
+        assert_eq!(bytes(&drain(&mut new).await), [&b"\x00to alice"[..]]);
+        new.send(Message::binary(b"\x00to bob".to_vec())).await;
+        assert_eq!(bytes(&drain(&mut bob).await), [&b"\x00to bob"[..]]);
+    }
+
+    #[tokio::test]
+    async fn late_logoff_does_not_remove_the_new_connection() {
+        let tx = server(200);
+        let session = |id| Session { id, replaces: true };
+        let (old_tx, _old_rx) = mpsc::channel(8);
+        let (new_tx, mut new_rx) = mpsc::channel(8);
+        for (id, sender) in [(1, old_tx), (2, new_tx)] {
+            let (ok_tx, ok_rx) = oneshot::channel();
+            let hello = Message::text("");
+            let init = WsEvent::Init(7, 1, sender, ok_tx, hello, Delivery::Ephemeral, session(id));
+            tx.send(init).await.unwrap();
+            ok_rx.await.unwrap();
+        }
+        tx.send(WsEvent::Logoff(7, 1, session(1))).await.unwrap();
+        let msg = WsEvent::Msg(8, 1, Message::binary(b"x".to_vec()), Delivery::Stored);
+        tx.send(msg).await.unwrap();
+        let got = time::timeout(Duration::from_secs(1), new_rx.recv()).await;
+        assert_eq!(got.unwrap().unwrap().unwrap().unwrap().as_bytes(), b"x");
+    }
+
+    #[tokio::test]
+    async fn v2_still_refuses_a_second_connection() {
+        let tx = server(200);
+        let mut bob = join(&tx, Version::V2, "bob", "ch").await;
+        let mut old = join(&tx, Version::V2, "alice", "ch").await;
+        let mut new = join(&tx, Version::V2, "alice", "ch").await;
+        new.recv_closed().await.expect("the new one is refused");
+        drain(&mut old).await;
+        bob.send(Message::binary(b"hi".to_vec())).await;
+        assert_eq!(bytes(&drain(&mut old).await), [&b"hi"[..]]);
     }
 
     #[tokio::test]
