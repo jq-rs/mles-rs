@@ -4,6 +4,13 @@ All notable changes to Mles project will be documented in this file after 1.0-re
 The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/)
 and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+Draft Mles protocol v3 (`mles-websocket-v3`), see docs/mles-v3.md: ephemeral frames
+are relayed but not kept in history. v2 clients keep working.
+
+Client WebSocket pings are no longer relayed to the channel or kept in history.
+
 ## [2.9.4]
 
 CORS cmd line parameter.

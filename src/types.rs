@@ -24,6 +24,15 @@ pub(crate) struct ChannelInfo {
     pub(crate) last_activity: SystemTime,
 }
 
+/// Whether the server keeps a frame in the channel history.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Delivery {
+    /// Relayed and kept in history.
+    Stored,
+    /// Relayed only. Never kept, and dropped for receivers that lag behind.
+    Ephemeral,
+}
+
 #[derive(Debug)]
 pub(crate) enum WsEvent {
     Init(
@@ -32,8 +41,9 @@ pub(crate) enum WsEvent {
         Sender<Option<Result<Message, warp::Error>>>,
         oneshot::Sender<u64>,
         Message,
+        Delivery,
     ),
-    Msg(u64, u64, Message),
+    Msg(u64, u64, Message, Delivery),
     Logoff(u64, u64),
 }
 

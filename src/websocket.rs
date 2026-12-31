@@ -5,7 +5,7 @@
  *  Copyright (C) 2023-2025  Mles developers
  */
 use crate::auth::verify_auth;
-use crate::types::{ChannelInfo, MlesHeader, WsEvent};
+use crate::types::{ChannelInfo, Delivery, MlesHeader, WsEvent};
 use futures_util::{SinkExt, StreamExt};
 use siphasher::sip::SipHasher;
 use std::collections::HashMap;
@@ -24,10 +24,63 @@ use warp::Filter;
 use warp::ws::Message;
 
 pub(crate) const ACCEPTED_PROTOCOL: &str = "mles-websocket";
+pub(crate) const ACCEPTED_PROTOCOL_V3: &str = "mles-websocket-v3";
+
+/// First byte of every v3 binary frame. Frames are relayed with it intact.
+const V3_FRAME_STORED: u8 = 0x00;
+const V3_FRAME_EPHEMERAL: u8 = 0x01;
+
 const WS_BUF: usize = 128;
 const PING_INTERVAL: u64 = 24000;
 const CHANNEL_CLEANUP_DAYS: u64 = 30;
 const CLEANUP_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60); // Run once per day
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Version {
+    V2,
+    V3,
+}
+
+impl Version {
+    fn subprotocol(self) -> &'static str {
+        match self {
+            Version::V2 => ACCEPTED_PROTOCOL,
+            Version::V3 => ACCEPTED_PROTOCOL_V3,
+        }
+    }
+
+    /// v2 and v3 frames differ, so a channel name must never resolve to the
+    /// same channel in both. Separate hash keys keep the two apart whatever
+    /// name a client picks.
+    fn channel_hash(self, channel: &str) -> u64 {
+        match self {
+            Version::V2 => SipHasher::new(),
+            Version::V3 => SipHasher::new_with_keys(3, 0),
+        }
+        .hash(channel.as_bytes())
+    }
+
+    /// How to deliver a frame, or `None` if this version does not allow it.
+    fn delivery(self, msg: &Message) -> Option<Delivery> {
+        match self {
+            Version::V2 => Some(Delivery::Stored),
+            Version::V3 if !msg.is_binary() => None,
+            Version::V3 => match msg.as_bytes().first() {
+                Some(&V3_FRAME_STORED) => Some(Delivery::Stored),
+                Some(&V3_FRAME_EPHEMERAL) => Some(Delivery::Ephemeral),
+                _ => None,
+            },
+        }
+    }
+
+    /// v2 replays join headers from history. v3 history holds stored frames only.
+    fn join_delivery(self) -> Delivery {
+        match self {
+            Version::V2 => Delivery::Stored,
+            Version::V3 => Delivery::Ephemeral,
+        }
+    }
+}
 
 pub(crate) fn add_message(msg: Message, limit: u32, queue: &mut VecDeque<Message>) {
     let limit = limit as usize;
@@ -74,7 +127,7 @@ pub(crate) fn spawn_event_loop(mut rx: ReceiverStream<WsEvent>, limit: u32) {
                 // Handle websocket events
                 Some(event) = rx.next() => {
                     match event {
-                        WsEvent::Init(h, ch, tx2, err_tx, msg) => {
+                        WsEvent::Init(h, ch, tx2, err_tx, msg, delivery) => {
                             if !ch_db.contains_key(&ch) {
                                 ch_db.entry(ch).or_default();
                             }
@@ -101,7 +154,9 @@ pub(crate) fn spawn_event_loop(mut rx: ReceiverStream<WsEvent>, limit: u32) {
                                             log::debug!("Failed to send queue message: {}", err);
                                         }
                                     }
-                                    add_message(msg, limit, &mut channel_info.messages);
+                                    if delivery == Delivery::Stored {
+                                        add_message(msg, limit, &mut channel_info.messages);
+                                    }
                                     channel_info.last_activity = SystemTime::now();
                                 } else {
                                     log::warn!("Init done to {h:x} into {ch:x}, closing!");
@@ -110,16 +165,25 @@ pub(crate) fn spawn_event_loop(mut rx: ReceiverStream<WsEvent>, limit: u32) {
                                 }
                             }
                         }
-                        WsEvent::Msg(h, ch, msg) => {
+                        WsEvent::Msg(h, ch, msg, delivery) => {
                             if let Some(uid_db) = ch_db.get(&ch) {
                                 for (_, tx) in uid_db.iter().filter(|(xh, _)| **xh != h) {
+                                    if delivery == Delivery::Ephemeral {
+                                        // A newer one follows soon, so never wait for a slow receiver
+                                        if let Err(err) = tx.try_send(Some(Ok(msg.clone()))) {
+                                            log::debug!("Dropped ephemeral message: {}", err);
+                                        }
+                                        continue;
+                                    }
                                     let res = tx.send(Some(Ok(msg.clone()))).await;
                                     if let Err(err) = res {
                                         log::debug!("Failed to send message: {}", err);
                                     }
                                 }
                                 if let Some(channel_info) = msg_db.get_mut(&ch) {
-                                    add_message(msg, limit, &mut channel_info.messages);
+                                    if delivery == Delivery::Stored {
+                                        add_message(msg, limit, &mut channel_info.messages);
+                                    }
                                     channel_info.last_activity = SystemTime::now();
                                 }
                             }
@@ -142,11 +206,12 @@ pub(crate) fn spawn_event_loop(mut rx: ReceiverStream<WsEvent>, limit: u32) {
 
 pub(crate) fn create_ws_handler(
     tx_clone: Sender<WsEvent>,
+    version: Version,
 ) -> impl warp::Filter<Extract = (impl warp::Reply,), Error = warp::Rejection> + Clone {
     warp::ws()
         .and(warp::header::exact(
             "Sec-WebSocket-Protocol",
-            ACCEPTED_PROTOCOL,
+            version.subprotocol(),
         ))
         .map(move |ws: warp::ws::Ws| {
             let tx_inner = tx_clone.clone();
@@ -198,8 +263,7 @@ pub(crate) fn create_ws_handler(
                                 let mut hasher = SipHasher::new();
                                 msghdr.hash(&mut hasher);
                                 h.store(hasher.finish(), Ordering::SeqCst);
-                                let hasher = SipHasher::new();
-                                ch.store(hasher.hash(msghdr.channel.as_bytes()), Ordering::SeqCst);
+                                ch.store(version.channel_hash(&msghdr.channel), Ordering::SeqCst);
 
                                 if !verify_auth(
                                     &msghdr.uid,
@@ -222,6 +286,7 @@ pub(crate) fn create_ws_handler(
                                         tx2_spawn.clone(),
                                         err_tx,
                                         msg,
+                                        version.join_delivery(),
                                     ))
                                     .await
                                 {
@@ -275,11 +340,23 @@ pub(crate) fn create_ws_handler(
                             continue;
                         }
 
+                        // The websocket layer has already answered it
+                        if msg.is_ping() {
+                            continue;
+                        }
+
+                        let Some(delivery) = version.delivery(&msg) else {
+                            log::debug!("Invalid v3 frame, closing");
+                            let _ = tx2_spawn.send(Some(Ok(Message::close()))).await;
+                            break;
+                        };
+
                         if let Err(err) = tx
                             .send(WsEvent::Msg(
                                 h.load(Ordering::SeqCst),
                                 ch.load(Ordering::SeqCst),
                                 msg,
+                                delivery,
                             ))
                             .await
                         {
@@ -357,6 +434,122 @@ pub(crate) fn create_ws_handler(
         })
         .with(warp::reply::with::header(
             "Sec-WebSocket-Protocol",
-            ACCEPTED_PROTOCOL,
+            version.subprotocol(),
         ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use warp::test::WsClient;
+
+    fn server(limit: u32) -> Sender<WsEvent> {
+        let (tx, rx) = mpsc::channel(16);
+        spawn_event_loop(ReceiverStream::new(rx), limit);
+        tx
+    }
+
+    async fn join(tx: &Sender<WsEvent>, version: Version, uid: &str, channel: &str) -> WsClient {
+        let mut client = warp::test::ws()
+            .header("Sec-WebSocket-Protocol", version.subprotocol())
+            .handshake(create_ws_handler(tx.clone(), version))
+            .await
+            .expect("handshake");
+        client
+            .send_text(format!(r#"{{"uid":"{uid}","channel":"{channel}"}}"#))
+            .await;
+        // Let the event loop register the client
+        time::sleep(Duration::from_millis(50)).await;
+        client
+    }
+
+    /// Everything received until the connection goes quiet.
+    async fn drain(client: &mut WsClient) -> Vec<Message> {
+        let mut msgs = Vec::new();
+        while let Ok(Ok(msg)) = time::timeout(Duration::from_millis(200), client.recv()).await {
+            msgs.push(msg);
+        }
+        msgs
+    }
+
+    fn bytes(msgs: &[Message]) -> Vec<&[u8]> {
+        msgs.iter().map(|m| m.as_bytes()).collect()
+    }
+
+    #[tokio::test]
+    async fn v3_ephemeral_is_relayed_but_not_stored() {
+        let tx = server(200);
+        let mut alice = join(&tx, Version::V3, "alice", "ch").await;
+        let mut bob = join(&tx, Version::V3, "bob", "ch").await;
+        alice.send(Message::binary(b"\x01typing".to_vec())).await;
+        alice.send(Message::binary(b"\x00hello".to_vec())).await;
+        assert_eq!(bytes(&drain(&mut bob).await), [&b"\x01typing"[..], b"\x00hello"]);
+
+        let mut carol = join(&tx, Version::V3, "carol", "ch").await;
+        assert_eq!(bytes(&drain(&mut carol).await), [&b"\x00hello"[..]]);
+    }
+
+    #[tokio::test]
+    async fn v3_typing_does_not_evict_stored_messages() {
+        let tx = server(3);
+        let mut alice = join(&tx, Version::V3, "alice", "ch").await;
+        alice.send(Message::binary(b"\x00keep".to_vec())).await;
+        for _ in 0..50 {
+            alice.send(Message::binary(b"\x01x".to_vec())).await;
+        }
+        let mut bob = join(&tx, Version::V3, "bob", "ch").await;
+        assert_eq!(bytes(&drain(&mut bob).await), [&b"\x00keep"[..]]);
+    }
+
+    #[tokio::test]
+    async fn v3_rejects_unknown_frames() {
+        for bad in [
+            Message::binary(b"\x02x".to_vec()),
+            Message::binary(Vec::new()),
+            Message::text("x"),
+        ] {
+            let tx = server(200);
+            let mut alice = join(&tx, Version::V3, "alice", "ch").await;
+            let mut bob = join(&tx, Version::V3, "bob", "ch").await;
+            alice.send(bad).await;
+            assert!(drain(&mut bob).await.is_empty());
+            alice.recv_closed().await.expect("sender is disconnected");
+        }
+    }
+
+    #[tokio::test]
+    async fn v2_stores_every_frame_unchanged() {
+        let tx = server(200);
+        let mut alice = join(&tx, Version::V2, "alice", "ch").await;
+        alice.send(Message::binary(b"\x01data".to_vec())).await;
+        let mut bob = join(&tx, Version::V2, "bob", "ch").await;
+        let msgs = drain(&mut bob).await;
+        assert_eq!(msgs.len(), 2);
+        assert!(msgs[0].is_text(), "v2 replays the join header");
+        assert_eq!(msgs[1].as_bytes(), b"\x01data");
+    }
+
+    #[tokio::test]
+    async fn v2_and_v3_channels_are_separate() {
+        let tx = server(200);
+        let mut old = join(&tx, Version::V2, "alice", "ch").await;
+        let mut new = join(&tx, Version::V3, "bob", "ch").await;
+        new.send(Message::binary(b"\x00new".to_vec())).await;
+        old.send(Message::binary(b"old".to_vec())).await;
+        assert!(drain(&mut old).await.is_empty());
+        assert!(drain(&mut new).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn pings_are_not_relayed_or_stored() {
+        for version in [Version::V2, Version::V3] {
+            let tx = server(200);
+            let mut alice = join(&tx, version, "alice", "ch").await;
+            let mut bob = join(&tx, version, "bob", "ch").await;
+            drain(&mut bob).await;
+            alice.send(Message::ping(b"p".to_vec())).await;
+            alice.send(Message::binary(b"\x00after".to_vec())).await;
+            assert_eq!(bytes(&drain(&mut bob).await), [&b"\x00after"[..]], "{version:?}");
+        }
+    }
 }
