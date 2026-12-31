@@ -10,6 +10,8 @@ pub(crate) mod cache;
 pub(crate) mod compression;
 pub(crate) mod files;
 pub(crate) mod http;
+#[cfg(test)]
+mod live;
 // Signing is for clients and tests
 #[allow(dead_code)]
 pub(crate) mod ownership;
